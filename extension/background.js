@@ -365,6 +365,81 @@ async function warmCacheTracks(tracks) {
   }
 }
 
+// 生成式音乐：向 host 请求 generateMusic（缓存优先 + 缺额生成），
+// 播放列表已带本地 streamUrl，无需再走网易云解析。
+async function runGenerativeMusic(ctx) {
+  const prefs = ctx.prefs || (await getPreferences());
+  const lat = Number.isFinite(ctx.latitude) ? ctx.latitude : null;
+  const lon = Number.isFinite(ctx.longitude) ? ctx.longitude : null;
+  const payload = {
+    type: "generateMusic",
+    mode: "pickOrGenerate",
+    lang: currentLang,
+    text: ctx.text || "",
+    djName: ctx.djName ?? prefs.djName ?? "Claudefm",
+    profileSummary: ctx.profileSummary ?? "",
+    likedTracks: Array.isArray(ctx.likedTracks) ? ctx.likedTracks : [],
+    dislikedTracks: Array.isArray(ctx.dislikedTracks) ? ctx.dislikedTracks : [],
+    count: Number(ctx.count) || 3,
+    maxGenerate: Number(ctx.maxGenerate) != null ? Number(ctx.maxGenerate) : 2,
+    latitude: lat,
+    longitude: lon,
+    weather: ctx.weather || "",
+    mood: ctx.mood || "",
+    preferences: {
+      localAiToolMode: prefs.localAiToolMode || "auto",
+      localAiToolId: prefs.localAiToolId || "",
+      aiProvider: prefs.aiProvider || "local",
+    },
+  };
+
+  // 生成较慢：给 4 分钟上限
+  const resp = await Promise.race([
+    sendNative(payload),
+    new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 240000)),
+  ]);
+
+  const broadcastType = ctx.broadcastType || "chatResult";
+  if (!resp?.ok) {
+    const err = resp?.error === "timeout"
+      ? bgT("音乐生成超时，请稍后再试", "Music generation timed out, please try again later.")
+      : (resp?.error && /api_key|not configured/i.test(String(resp.error))
+        ? bgT("生成式音乐未配置，请在设置中填写 MiniMax API Key（minimax-config.json）", "Generative music not configured. Set your MiniMax API key in minimax-config.json.")
+        : bgT(`音乐生成失败：${resp?.error || "未知错误"}`, `Music generation failed: ${resp?.error || "unknown error"}`));
+    broadcast({ type: broadcastType, result: { say: err, play: [] } });
+    return;
+  }
+
+  if (resp.profileSummary) {
+    await chrome.storage.local.set({ profileSummary: resp.profileSummary });
+  }
+  // 生成曲被踩过的极少见（title 唯一），仍走一次过滤保持一致
+  try {
+    if (resp.result && Array.isArray(resp.result.play)) {
+      resp.result.play = applyTrackVotesFilter(resp.result.play, ctx.votes || {});
+    }
+  } catch {}
+
+  broadcast({ type: broadcastType, result: resp.result, toolContext: { toolLabel: "MiniMax Music", mode: "generative" } });
+  try {
+    await appendDailyConversation(ctx.kind || "chat", ctx.text || "", resp.result);
+  } catch {}
+  try {
+    await prependListSection(ctx.kind || "chat", resp.result);
+  } catch {}
+
+  // 后台预生成：补充当前氛围下的缓存，让下一首更快命中
+  try {
+    void sendNative({
+      ...payload,
+      mode: "prefill",
+      count: 2,
+      maxGenerate: 2,
+      mood: resp.result?.mood || ctx.mood || "",
+    });
+  } catch {}
+}
+
 async function onChat(text, options = {}) {
   const { turnCount } = await chrome.storage.local.get("turnCount");
   const nextTurnCount = Number(turnCount ?? 0) + 1;
@@ -389,6 +464,22 @@ async function onChat(text, options = {}) {
     if (vote === 1) likedTracks.push({ name, artist });
     else dislikedTracks.push({ name, artist });
   });
+
+  // 生成式音乐模式：走 MiniMax 生成，不再让 host 从网易云推荐
+  if ((prefs.musicMode || "netease") === "generative" && !options?.chatOnly) {
+    await runGenerativeMusic({
+      kind: "chat",
+      text,
+      djName: prefs.djName ?? "Claudefm",
+      profileSummary: profileSummary ?? "",
+      likedTracks: likedTracks.slice(0, 20),
+      dislikedTracks: dislikedTracks.slice(0, 20),
+      votes,
+      prefs,
+      broadcastType: "chatResult",
+    });
+    return;
+  }
 
   const payload = {
     type: "chat",
@@ -631,6 +722,26 @@ async function maybeWelcome(port) {
     const lon = loc?.coords?.longitude;
     const hasCoords = Number.isFinite(lat) && Number.isFinite(lon);
 
+    // 生成式音乐模式：欢迎推荐也走 MiniMax 生成
+    if ((prefs.musicMode || "netease") === "generative") {
+      await runGenerativeMusic({
+        kind: "welcome",
+        text: "",
+        djName: prefs.djName ?? "Claudefm",
+        profileSummary: profileSummary ?? "",
+        likedTracks: [],
+        dislikedTracks: [],
+        votes,
+        prefs,
+        latitude: hasCoords ? lat : null,
+        longitude: hasCoords ? lon : null,
+        broadcastType: "chatResult",
+      });
+      if (gen !== welcomeGeneration) return;
+      autoRecommendDone = true;
+      return;
+    }
+
     const payload = {
       type: "welcome",
       lang: currentLang,
@@ -838,6 +949,67 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             if (vote === 1) likedTracks.push({ name, artist });
             else dislikedTracks.push({ name, artist });
           });
+
+          // 生成式音乐模式：走 MiniMax 缓存优先/缺额生成，播放列表自带本地 streamUrl
+          if ((prefs.musicMode || "netease") === "generative") {
+            const genPayload = {
+              type: "generateMusic",
+              mode: "pickOrGenerate",
+              lang: currentLang,
+              text: "",
+              djName: prefs.djName ?? "Claudefm",
+              profileSummary: profileSummary ?? "",
+              likedTracks: likedTracks.slice(0, 20),
+              dislikedTracks: dislikedTracks.slice(0, 20),
+              count: 3,
+              maxGenerate: 2,
+              preferences: {
+                localAiToolMode: prefs.localAiToolMode || "auto",
+                localAiToolId: prefs.localAiToolId || "",
+                aiProvider: prefs.aiProvider || "local",
+              },
+            };
+            let genResp;
+            try {
+              genResp = await Promise.race([
+                sendNative(genPayload),
+                new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 240000)),
+              ]);
+            } catch {
+              genResp = { ok: false };
+            }
+            if (!genResp?.ok || !Array.isArray(genResp.result?.play) || genResp.result.play.length === 0) {
+              void sendOffscreenCommand("player.nextBatchResult", { result: { play: [] }, ttsAudioUrl: "" });
+              return;
+            }
+            if (genResp.profileSummary) {
+              await chrome.storage.local.set({ profileSummary: genResp.profileSummary });
+            }
+            void prependListSection("nextBatch", genResp.result).catch(() => {});
+            let ttsAudioUrl = "";
+            const genSegue = genResp.result?.segue ? String(genResp.result.segue).trim() : "";
+            if (genSegue) {
+              try {
+                const ttsResp = await sendNativeWithTimeout({ type: "tts", text: genSegue }, 30000);
+                if (ttsResp?.ok && ttsResp.audioUrl) ttsAudioUrl = ttsResp.audioUrl;
+              } catch {}
+            }
+            void sendOffscreenCommand("player.nextBatchResult", {
+              result: genResp.result,
+              ttsAudioUrl,
+            });
+            broadcast({ type: "chatNotify", result: genResp.result });
+            try {
+              void sendNative({
+                ...genPayload,
+                mode: "prefill",
+                count: 2,
+                maxGenerate: 2,
+                mood: genResp.result?.mood || "",
+              });
+            } catch {}
+            return;
+          }
 
           const payload = {
             type: "nextBatch",

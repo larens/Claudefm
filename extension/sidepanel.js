@@ -67,6 +67,7 @@ const elSettingsDjNameInput = document.getElementById("settingsDjNameInput");
 const elSettingsDjNameSave = document.getElementById("settingsDjNameSave");
 const elSettingsKeepSession = document.getElementById("settingsKeepSession");
 const elSettingsAutoRecommend = document.getElementById("settingsAutoRecommend");
+const elSettingsMusicMode = document.getElementById("settingsMusicMode");
 const elSettingsNcmApiBase = document.getElementById("settingsNcmApiBase");
 const elSettingsNcmApiBaseSave = document.getElementById("settingsNcmApiBaseSave");
 
@@ -2278,6 +2279,16 @@ if (elSettingsAutoRecommend) {
   });
 }
 
+if (elSettingsMusicMode) {
+  elSettingsMusicMode.addEventListener("change", async () => {
+    const enabled = Boolean(elSettingsMusicMode.checked);
+    try {
+      await patchPreferences({ musicMode: enabled ? "generative" : "netease" });
+    } catch {}
+    setHint(enabled ? __t("已开启生成式音乐（AI 原创）") : __t("已切换为网易云推荐"));
+  });
+}
+
 if (elAiToolModeAuto) {
   elAiToolModeAuto.addEventListener("change", async () => {
     if (!elAiToolModeAuto.checked) return;
@@ -2508,6 +2519,7 @@ safePost({ type: "ready", lang: __lang });
   if (elSettingsKeepSession) elSettingsKeepSession.checked = keepSessionOnClose;
   autoRecommendPlay = prefs.autoRecommendPlay !== false;
   if (elSettingsAutoRecommend) elSettingsAutoRecommend.checked = autoRecommendPlay;
+  if (elSettingsMusicMode) elSettingsMusicMode.checked = (prefs.musicMode || "netease") === "generative";
   if (elSettingsNcmApiBase) elSettingsNcmApiBase.value = prefs.ncmApiBase || "http://localhost:3000";
   localAiToolMode = prefs.localAiToolMode || "auto";
   localAiToolId = prefs.localAiToolId || "";

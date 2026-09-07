@@ -875,10 +875,12 @@ function ensureCacheFolders() {
   const tracks = path.join(base, "tracks");
   const covers = path.join(base, "covers");
   const tts = path.join(base, "tts");
+  const music = path.join(base, "music");
   fs.mkdirSync(tracks, { recursive: true });
   fs.mkdirSync(covers, { recursive: true });
   fs.mkdirSync(tts, { recursive: true });
-  return { base, tracks, covers, tts };
+  fs.mkdirSync(music, { recursive: true });
+  return { base, tracks, covers, tts, music };
 }
 
 // Direct HTTP fetch (no browser tab needed, works for most SSR pages)
@@ -1032,6 +1034,358 @@ function loadTtsConfig() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// MiniMax Music：生成式音乐（学习偏好 -> 生成原创曲 -> 本地缓存 -> 按心情/时间/氛围复用）
+// ---------------------------------------------------------------------------
+
+function getMinimaxConfigPath() {
+  return path.join(getClaudefmFolder(), "minimax-config.json");
+}
+
+// 读取 MiniMax 音乐生成配置。api_key 为空则返回 null（视为未启用生成式音乐）。
+function loadMinimaxConfig() {
+  const p = getMinimaxConfigPath();
+  const data = safeJsonLoad(p);
+  if (!data || typeof data !== "object") return null;
+  const apiKey = String(data.api_key || "").trim();
+  if (!apiKey) return null;
+  const audio = data.audio_setting && typeof data.audio_setting === "object" ? data.audio_setting : {};
+  return {
+    provider: String(data.provider || "minimax").trim(),
+    apiKey,
+    groupId: String(data.group_id || "").trim(),
+    endpoint: String(data.endpoint || "https://api.minimax.cn/v1/music_generation").trim(),
+    model: String(data.model || "music-3.0").trim(),
+    audioSetting: {
+      sample_rate: Number(audio.sample_rate) || 44100,
+      bitrate: Number(audio.bitrate) || 256000,
+      format: String(audio.format || "mp3").trim() || "mp3",
+    },
+  };
+}
+
+// 归一化氛围标签，作为缓存桶的一部分（心情+时间段+天气）
+function normalizeMoodTag(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\-_–—·•、，,。.!！?？'"“”"‘’()（）【】[\]{}<>《》:：;；/\\|]+/g, "")
+    .slice(0, 40);
+}
+
+// 生成音乐缓存 key：同一「心情|时间段|天气|风格」桶下，用歌词+风格 hash 做唯一标识
+function buildMusicCacheKey(meta) {
+  const mood = normalizeMoodTag(meta && meta.mood);
+  const timeSeg = normalizeMoodTag(meta && meta.timeSeg);
+  const weather = normalizeMoodTag(meta && meta.weather);
+  const style = String((meta && meta.style) || "").trim();
+  const lyrics = String((meta && meta.lyrics) || "").trim();
+  const bucket = [mood, timeSeg, weather].filter(Boolean).join("|") || "default";
+  const content = `${bucket}::${style}::${lyrics}`;
+  return { bucket, id: sha1Hex(content) };
+}
+
+function getMusicIndexPath() {
+  const folders = ensureCacheFolders();
+  return path.join(folders.base, "music-index.json");
+}
+
+// 把生成好的音频（buffer）落盘到 cache/music/<id>.<ext>，并写入 music-index.json
+function cacheMusicAudio(id, bucket, buf, meta, ext) {
+  const folders = ensureCacheFolders();
+  const useExt = ext === "wav" ? "wav" : "mp3";
+  const filePath = path.join(folders.music, `${id}.${useExt}`);
+  try {
+    if (!buf || !buf.length) return { ok: false, error: "empty audio buffer" };
+    if (buf.length > 40 * 1024 * 1024) return { ok: false, error: "music audio too large" };
+    fs.writeFileSync(filePath, buf);
+  } catch (e) {
+    return { ok: false, error: e.message || String(e) };
+  }
+  const indexPath = getMusicIndexPath();
+  const index = safeJsonLoad(indexPath) || {};
+  if (!index.buckets || typeof index.buckets !== "object") index.buckets = {};
+  const entry = {
+    id,
+    bucket,
+    ext: useExt,
+    title: String((meta && meta.title) || "").trim(),
+    style: String((meta && meta.style) || "").trim(),
+    mood: String((meta && meta.mood) || "").trim(),
+    timeSeg: String((meta && meta.timeSeg) || "").trim(),
+    weather: String((meta && meta.weather) || "").trim(),
+    lyrics: String((meta && meta.lyrics) || "").trim(),
+    durationMs: Number((meta && meta.durationMs)) || 0,
+    createdAt: new Date().toISOString().slice(0, 19),
+  };
+  index.tracks = index.tracks && typeof index.tracks === "object" ? index.tracks : {};
+  index.tracks[id] = entry;
+  const list = Array.isArray(index.buckets[bucket]) ? index.buckets[bucket] : [];
+  if (!list.includes(id)) list.push(id);
+  index.buckets[bucket] = list;
+  safeJsonWrite(indexPath, index);
+  return { ok: true, id, bucket, path: filePath, entry };
+}
+
+// 从缓存桶中挑一首（未播过优先，否则随机），返回其元数据；无则返回 miss
+function pickCachedMusic(bucket, excludeIds) {
+  const indexPath = getMusicIndexPath();
+  const index = safeJsonLoad(indexPath);
+  if (!index || typeof index !== "object" || !index.buckets) return { ok: true, hit: false };
+  const exclude = new Set(Array.isArray(excludeIds) ? excludeIds : []);
+  const folders = ensureCacheFolders();
+  const candidates = [];
+  const bucketList = Array.isArray(index.buckets[bucket]) ? index.buckets[bucket] : [];
+  // 优先当前桶，其次所有桶（保证缓存尽量被复用）
+  const pools = [bucketList, Object.values(index.buckets).flat()];
+  for (const pool of pools) {
+    for (const id of pool) {
+      if (exclude.has(id) || candidates.includes(id)) continue;
+      const entry = index.tracks && index.tracks[id];
+      if (!entry) continue;
+      const ext = entry.ext === "wav" ? "wav" : "mp3";
+      if (!fs.existsSync(path.join(folders.music, `${id}.${ext}`))) continue;
+      candidates.push(id);
+    }
+    if (candidates.length) break;
+  }
+  if (!candidates.length) return { ok: true, hit: false };
+  const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+  return { ok: true, hit: true, id: chosen, entry: index.tracks[chosen] };
+}
+
+function listCachedMusic() {
+  const indexPath = getMusicIndexPath();
+  const index = safeJsonLoad(indexPath);
+  if (!index || typeof index !== "object" || !index.tracks) return [];
+  return Object.values(index.tracks);
+}
+
+// 调用 MiniMax 音乐生成 API：输入歌词+风格，返回音频 buffer
+async function minimaxGenerateMusic(config, params) {
+  const cfg = config || loadMinimaxConfig();
+  if (!cfg || !cfg.apiKey) return { ok: false, error: "minimax config missing api_key" };
+
+  const prompt = String((params && params.style) || "").trim();
+  const lyrics = String((params && params.lyrics) || "").trim();
+  const isInstrumental = Boolean(params && params.instrumental);
+  if (!isInstrumental && !lyrics) return { ok: false, error: "lyrics required for vocal music" };
+  if (isInstrumental && !prompt) return { ok: false, error: "prompt required for instrumental music" };
+
+  const body = {
+    model: cfg.model || "music-3.0",
+    prompt: prompt.slice(0, 2000),
+    output_format: "hex",
+    audio_setting: cfg.audioSetting,
+  };
+  if (lyrics) body.lyrics = lyrics.slice(0, 3500);
+  if (isInstrumental) body.is_instrumental = true;
+  if (!lyrics && !isInstrumental) body.lyrics_optimizer = true;
+
+  let endpoint = cfg.endpoint || "https://api.minimax.cn/v1/music_generation";
+  if (cfg.groupId && !/[?&]GroupId=/.test(endpoint)) {
+    endpoint += (endpoint.includes("?") ? "&" : "?") + `GroupId=${encodeURIComponent(cfg.groupId)}`;
+  }
+
+  console.error(`[minimax] music_generation request: model=${body.model}, style=${prompt.slice(0, 40)}, lyricsLen=${lyrics.length}`);
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(180000),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      return { ok: false, error: `minimax http ${resp.status}: ${errText.slice(0, 200)}` };
+    }
+    const result = await resp.json();
+    const baseResp = result && result.base_resp;
+    if (baseResp && Number(baseResp.status_code) !== 0) {
+      return { ok: false, error: `minimax status ${baseResp.status_code}: ${baseResp.status_msg || ""}` };
+    }
+    const data = result && result.data ? result.data : null;
+    const audioField = data ? data.audio : "";
+    if (!audioField) return { ok: false, error: "minimax returned no audio" };
+
+    let buf = null;
+    const format = (cfg.audioSetting && cfg.audioSetting.format) || "mp3";
+    if (/^https?:\/\//i.test(String(audioField))) {
+      // output_format=url 情况（保险处理）
+      const audioResp = await fetch(String(audioField), { signal: AbortSignal.timeout(60000) });
+      if (!audioResp.ok) return { ok: false, error: `minimax audio download http ${audioResp.status}` };
+      buf = Buffer.from(await audioResp.arrayBuffer());
+    } else {
+      // hex 编码音频数据
+      buf = Buffer.from(String(audioField), "hex");
+    }
+    if (!buf || !buf.length) return { ok: false, error: "minimax decoded empty audio" };
+    const extra = result && result.extra_info ? result.extra_info : {};
+    return {
+      ok: true,
+      buffer: buf,
+      ext: format === "wav" ? "wav" : "mp3",
+      durationMs: Number(extra.music_duration) || 0,
+    };
+  } catch (e) {
+    return { ok: false, error: `minimax request failed: ${e.message || e}` };
+  }
+}
+
+// 生成音乐创意的 JSON schema：AI 产出可直接喂给 MiniMax 的字段
+function buildMusicIdeaSchema() {
+  return {
+    type: "object",
+    properties: {
+      say: { type: "string", description: "简短的 DJ 问候/串场，1-2 句" },
+      segue: { type: "string", description: "100-200字电台口播推荐语，描写情绪与氛围，不出现歌名" },
+      mood: { type: "string", description: "从对话与场景推断出的核心心情标签，如 平静/雀跃/思念/专注" },
+      ideas: {
+        type: "array",
+        minItems: 1,
+        maxItems: 4,
+        items: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "原创歌曲名" },
+            style: { type: "string", description: "风格/情绪/场景描述，逗号分隔，喂给音乐生成模型，<=200字" },
+            lyrics: { type: "string", description: "歌词，用 \\n 分行，可用 [verse]/[chorus] 等结构标签；纯音乐留空" },
+            instrumental: { type: "boolean", description: "是否纯音乐（无人声）" },
+          },
+          required: ["title", "style"],
+        },
+      },
+      memory: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { type: { type: "string" }, text: { type: "string" } },
+          required: ["type", "text"],
+        },
+      },
+    },
+    required: ["say", "segue", "mood", "ideas"],
+  };
+}
+
+// 构造"生成原创音乐创意"的 prompt：融合心情/时间/氛围 + 用户偏好画像
+function buildMusicIdeaPrompt(input) {
+  const dj = String((input && input.djName) || "Claudefm").replace(/\r|\n/g, " ").trim().slice(0, 24) || "Claudefm";
+  const lang = (input && input.lang) || "zh";
+  const isEn = lang === "en";
+  const scene = String((input && input.scene) || "").trim();
+  const mood = String((input && input.mood) || "").trim();
+  const count = Math.max(1, Math.min(4, Number((input && input.count)) || 2));
+  const profile = String((input && input.profileSummary) || "").trim();
+  const likedTracks = Array.isArray(input && input.likedTracks) ? input.likedTracks : [];
+  const dislikedTracks = Array.isArray(input && input.dislikedTracks) ? input.dislikedTracks : [];
+  const memMd = readMusicMemoryFile();
+  const empty = ht("host.empty", lang);
+
+  const fmtTracks = (items, limit = 20) =>
+    items
+      .slice(0, limit)
+      .map((t) => {
+        const name = t && t.name ? String(t.name).trim() : "";
+        const artist = t && t.artist ? String(t.artist).trim() : "";
+        if (!name || !artist) return "";
+        return `- ${name} - ${artist}`;
+      })
+      .filter(Boolean)
+      .join("\n");
+
+  const instructions = isEn
+    ? [
+        `You are ${dj}, a personal music DJ who CREATES original songs for the user instead of recommending existing ones.`,
+        `Based on the user's taste profile, mood, time of day and atmosphere, design ${count} original song idea(s).`,
+        "For each idea provide: a title, a style description (comma-separated moods/genres/scenes, fed to a music model), and lyrics (use \\n between lines, structure tags like [verse]/[chorus] are supported). For instrumental pieces set instrumental=true and leave lyrics empty.",
+        "Match the songs to the user's liked styles, avoid what they disliked, and fit the current mood/time/weather.",
+        "segue is a 100-200 word spoken radio intro about emotion & atmosphere, never mention titles.",
+        "mood is a single core mood tag you infer from the conversation and scene.",
+        "Output strict JSON per the schema.",
+      ]
+    : [
+        `你是 ${dj}，一位为用户「原创创作」歌曲的私人 DJ——不是推荐已有歌曲，而是为 TA 量身生成新歌。`,
+        `请结合用户的音乐偏好画像、当前心情、时间段与氛围，设计 ${count} 个原创歌曲创意。`,
+        "每个创意包含：title（歌曲名）、style（风格/情绪/场景的逗号分隔描述，会喂给音乐生成模型，<=200字）、lyrics（歌词，用 \\n 分行，可用 [verse]/[chorus] 等结构标签）。若做纯音乐则 instrumental=true 且 lyrics 留空。",
+        "创作要贴合用户喜欢的风格、规避其踩过的风格，并契合当前心情/时间/天气氛围。",
+        "segue 是 100-200 字电台口播推荐语，描写情绪与氛围，绝不出现歌名。",
+        "mood 是你从对话和场景中推断出的一个核心心情标签。",
+        "严格按 schema 输出 JSON。",
+      ];
+
+  return [
+    instructions.join("\n"),
+    "",
+    isEn ? "[Current Mood Hint]" : "【当前心情提示】",
+    mood || (isEn ? "(infer from conversation and scene)" : "（请从对话与场景推断）"),
+    "",
+    isEn ? "[likedTracks (liked)]" : "【likedTracks（赞）】",
+    fmtTracks(likedTracks) || empty,
+    "",
+    isEn ? "[dislikedTracks (disliked)]" : "【dislikedTracks（踩）】",
+    fmtTracks(dislikedTracks) || empty,
+    "",
+    isEn ? "[Memory File (music.md summary)]" : "【历史记忆文件（music.md 摘要）】",
+    (memMd || "").trim() || empty,
+    "",
+    isEn ? "[Profile Summary]" : "【画像摘要】",
+    profile || empty,
+    "",
+    isEn ? "[Scene Info]" : "【场景信息】",
+    scene || empty,
+    "",
+    isEn ? "[User Message]" : "【用户消息】",
+    String((input && input.text) || "") || empty,
+  ].join("\n");
+}
+
+// 通过 local CLI 或 cloud MiMo 生成音乐创意（复用现有 AI 通道）
+async function runMusicIdea(prompt, schema, lang, preferences) {
+  const aiProvider = (preferences && preferences.aiProvider) || "local";
+  if (aiProvider === "cloud") {
+    // 复用 MiMo 云端 chat，但走通用 JSON 解析（非 DJ 校验）
+    const config = loadTtsConfig();
+    if (!config || !config.apiKey) return { ok: false, error: ht("host.error.cloudUnavailable", lang) };
+    const endpoint = config.endpoint || "https://api.xiaomimimo.com/v1/chat/completions";
+    const sys = lang === "en"
+      ? "You are a creative music producer. Always output valid JSON per the requested schema."
+      : "你是一位富有创意的音乐制作人。请严格按要求的 JSON schema 输出。";
+    const messages = [
+      { role: "system", content: sys + "\nJSON schema: " + JSON.stringify(schema) },
+      { role: "user", content: prompt },
+    ];
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "api-key": config.apiKey },
+        body: JSON.stringify({ model: "mimo-v2.5-pro", messages, temperature: 0.85 }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => "");
+        return { ok: false, error: `MiMo API error ${resp.status}: ${errText.slice(0, 200)}` };
+      }
+      const result = await resp.json();
+      const raw = result && result.choices && result.choices[0] && result.choices[0].message && result.choices[0].message.content;
+      const parsed = extractJsonFromText(String(raw || ""));
+      if (!parsed) return { ok: false, error: "music idea response was not valid JSON" };
+      return { ok: true, result: parsed };
+    } catch (e) {
+      return { ok: false, error: `music idea request failed: ${e.message || e}` };
+    }
+  }
+  // local：走 Claude CLI（复用 runClaudeWithRetry）
+  const detection = detectLocalAiTools();
+  const resolved = resolveLocalAiTool(preferences || {}, detection);
+  if (!resolved.tool) return { ok: false, error: ht("host.error.noLocalAiTool", lang) };
+  return await runWithLocalAiTool(resolved.tool, prompt, schema);
+}
+
 async function mimoTtsSynthesize(text, config) {
   let s = String(text || "").trim();
   if (!s) return { ok: false, error: "empty text" };
@@ -1105,7 +1459,7 @@ async function runPodcastScript(prompt, lang) {
     { role: "user", content: prompt },
   ];
 
-  const body = JSON.stringify({ model: "mimo-v2-flash", messages, temperature: 0.7 });
+  const body = JSON.stringify({ model: "mimo-v2.5-pro", messages, temperature: 0.7 });
 
   console.error(`[podcast] script request: endpoint=${endpoint}, text=${prompt.slice(0, 60)}...`);
 
@@ -1162,7 +1516,7 @@ async function runMiMoChat(prompt, schema, lang) {
     return { ok: false, error: ht("host.error.cloudUnavailable", lang) };
   }
 
-  const model = "mimo-v2-flash";
+  const model = "mimo-v2.5-pro";
   const endpoint = config.endpoint || "https://api.xiaomimimo.com/v1/chat/completions";
 
   const isEn = lang === "en";
@@ -1284,6 +1638,37 @@ function ensureMediaServer() {
             const isWav = buf.length > 4 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46;
             res.writeHead(200, { ...corsHeaders, "Content-Type": isWav ? "audio/wav" : "audio/mpeg", "Content-Length": buf.length });
             res.end(buf);
+          } catch { res.writeHead(500); res.end(); }
+          return;
+        }
+
+        if (url.pathname.startsWith("/music/")) {
+          const rawId = url.pathname.replace(/^\/music\//, "");
+          const hash = rawId.replace(/[^a-z0-9_]/gi, "");
+          if (!hash) { res.writeHead(404); res.end(); return; }
+          const folders = ensureCacheFolders();
+          let filePath = path.join(folders.music, `${hash}.mp3`);
+          if (!fs.existsSync(filePath)) filePath = path.join(folders.music, `${hash}.wav`);
+          if (!fs.existsSync(filePath)) { res.writeHead(404); res.end(); return; }
+          try {
+            const stat = fs.statSync(filePath);
+            const buf = fs.readFileSync(filePath);
+            const isWav = buf.length > 4 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46;
+            // Support HTTP Range so <audio> can seek in generated tracks
+            const range = req.headers.range;
+            const contentType = isWav ? "audio/wav" : "audio/mpeg";
+            if (range) {
+              const m = /bytes=(\d*)-(\d*)/.exec(range);
+              const start = m && m[1] ? parseInt(m[1], 10) : 0;
+              const end = m && m[2] ? parseInt(m[2], 10) : stat.size - 1;
+              if (start >= stat.size || end >= stat.size) { res.writeHead(416, { ...corsHeaders, "Content-Range": `bytes */${stat.size}` }); res.end(); return; }
+              const chunk = buf.slice(start, end + 1);
+              res.writeHead(206, { ...corsHeaders, "Content-Type": contentType, "Content-Length": chunk.length, "Content-Range": `bytes ${start}-${end}/${stat.size}`, "Accept-Ranges": "bytes" });
+              res.end(chunk);
+            } else {
+              res.writeHead(200, { ...corsHeaders, "Content-Type": contentType, "Content-Length": buf.length, "Accept-Ranges": "bytes" });
+              res.end(buf);
+            }
           } catch { res.writeHead(500); res.end(); }
           return;
         }
@@ -2001,6 +2386,155 @@ function prependListSection(input) {
   return { ok: true, path: filePath, inserted: true, stamp, kind };
 }
 
+// 生成式音乐编排：先用缓存，缺额才调 MiniMax 生成。
+// mode="pickOrGenerate"：返回可播放的 play 列表（带本地 streamUrl）；
+// mode="prefill"：后台预生成，只填充缓存不返回播放列表。
+async function orchestrateGeneratedMusic(msg) {
+  const lang = msg && msg.lang ? String(msg.lang) : "zh";
+  const cfg = loadMinimaxConfig();
+  if (!cfg) {
+    return { ok: false, error: ht ? "minimax-config.json 未配置或缺少 api_key" : "minimax not configured" };
+  }
+  const mode = msg && msg.mode === "prefill" ? "prefill" : "pickOrGenerate";
+  const want = Math.max(1, Math.min(4, Number(msg && msg.count) || (mode === "prefill" ? 2 : 3)));
+  const maxGenerate = Math.max(0, Math.min(4, Number(msg && msg.maxGenerate) != null ? Number(msg.maxGenerate) : (mode === "prefill" ? want : 2)));
+
+  const now = new Date();
+  const timeSeg = getTimeSegment(now);
+  const weather = String((msg && msg.weather) || "").trim();
+  const mood = String((msg && msg.mood) || "").trim();
+
+  const preferences = msg && msg.preferences ? msg.preferences : {};
+  const profileSummary = msg && msg.profileSummary ? String(msg.profileSummary) : "";
+
+  // 1) AI 产出创意（含 mood 推断），失败也不阻断——可退回纯缓存
+  let ideas = [];
+  let say = "";
+  let segue = "";
+  let inferredMood = mood;
+  let memory = [];
+  const ideaPrompt = buildMusicIdeaPrompt({
+    djName: (msg && msg.djName) || "Claudefm",
+    lang,
+    scene: (msg && msg.scene) || "",
+    mood,
+    count: want,
+    profileSummary,
+    likedTracks: (msg && msg.likedTracks) || [],
+    dislikedTracks: (msg && msg.dislikedTracks) || [],
+    text: (msg && msg.text) || "",
+  });
+  const ideaResp = await runMusicIdea(ideaPrompt, buildMusicIdeaSchema(), lang, preferences);
+  if (ideaResp && ideaResp.ok && ideaResp.result) {
+    const r = ideaResp.result;
+    say = String(r.say || "").trim();
+    segue = String(r.segue || "").trim();
+    if (r.mood) inferredMood = String(r.mood).trim();
+    if (Array.isArray(r.ideas)) {
+      ideas = r.ideas
+        .filter((it) => it && typeof it === "object" && String(it.title || "").trim() && String(it.style || "").trim())
+        .map((it) => ({
+          title: String(it.title).trim(),
+          style: String(it.style).trim(),
+          lyrics: String(it.lyrics || "").trim(),
+          instrumental: Boolean(it.instrumental),
+        }));
+    }
+    if (Array.isArray(r.memory)) {
+      memory = r.memory
+        .filter((m) => m && typeof m.text === "string" && m.text.trim())
+        .map((m) => ({ type: m.type ? String(m.type).trim() : "taste", text: String(m.text).trim() }));
+    }
+  }
+
+  const bucketMeta = { mood: inferredMood, timeSeg, weather };
+  const usedIds = [];
+  const play = [];
+  const port = await ensureMediaServer();
+
+  // 2) 先尽量用缓存填充（pickOrGenerate 模式）
+  if (mode === "pickOrGenerate") {
+    while (play.length < want) {
+      const picked = pickCachedMusic(buildMusicCacheKey({ ...bucketMeta, style: "", lyrics: "" }).bucket, usedIds);
+      if (!picked.hit) break;
+      usedIds.push(picked.id);
+      const e = picked.entry || {};
+      play.push({
+        name: e.title || "Generated",
+        artist: (msg && msg.djName) || "Claudefm",
+        provider: "minimax",
+        streamUrl: port ? `http://127.0.0.1:${port}/music/${picked.id}` : "",
+        durationMs: e.durationMs || 0,
+        generated: true,
+        cacheHit: true,
+      });
+    }
+  }
+
+  // 3) 缺额用 AI 创意逐条生成（受 maxGenerate 限制）
+  let generatedCount = 0;
+  const generatedMeta = [];
+  for (const idea of ideas) {
+    if (mode === "pickOrGenerate" && play.length >= want) break;
+    if (generatedCount >= maxGenerate) break;
+    const keyMeta = { ...bucketMeta, style: idea.style, lyrics: idea.lyrics };
+    const { bucket, id } = buildMusicCacheKey(keyMeta);
+    const folders = ensureCacheFolders();
+    let existsExt = "";
+    if (fs.existsSync(path.join(folders.music, `${id}.mp3`))) existsExt = "mp3";
+    else if (fs.existsSync(path.join(folders.music, `${id}.wav`))) existsExt = "wav";
+
+    if (!existsExt) {
+      const gen = await minimaxGenerateMusic(cfg, { style: idea.style, lyrics: idea.lyrics, instrumental: idea.instrumental });
+      if (!gen.ok) {
+        console.error(`[minimax] generate failed for "${idea.title}": ${gen.error}`);
+        continue;
+      }
+      const cached = cacheMusicAudio(id, bucket, gen.buffer, {
+        title: idea.title, style: idea.style, lyrics: idea.lyrics,
+        mood: inferredMood, timeSeg, weather, durationMs: gen.durationMs,
+      }, gen.ext);
+      if (!cached.ok) {
+        console.error(`[minimax] cache write failed for "${idea.title}": ${cached.error}`);
+        continue;
+      }
+      existsExt = gen.ext;
+      generatedCount += 1;
+    }
+    usedIds.push(id);
+    generatedMeta.push({ id, title: idea.title });
+    if (mode === "pickOrGenerate") {
+      play.push({
+        name: idea.title,
+        artist: (msg && msg.djName) || "Claudefm",
+        provider: "minimax",
+        streamUrl: port ? `http://127.0.0.1:${port}/music/${id}` : "",
+        durationMs: 0,
+        generated: true,
+        cacheHit: false,
+      });
+    }
+  }
+
+  const result = {
+    say: say || (lang === "en" ? "Let me compose something just for you." : "让我为你现场创作几首歌。"),
+    segue: segue || (lang === "en" ? "Music made for this very moment." : "为此刻量身创作的旋律。"),
+    play,
+    memory,
+    mood: inferredMood,
+  };
+
+  return {
+    ok: true,
+    mode,
+    result,
+    generatedCount,
+    generated: generatedMeta,
+    cachedTotal: listCachedMusic().length,
+    profileSummary: applyMemory(profileSummary, memory),
+  };
+}
+
 function ensureMusicFile(input) {
   const lang = input && input.lang ? String(input.lang) : "zh";
   const templatePath = resolveTemplatePath(input && input.templatePath ? String(input.templatePath) : "", lang);
@@ -2156,6 +2690,26 @@ readNativeMessageStream(async (msg) => {
       const resolved = msg.resolved && typeof msg.resolved === "object" ? msg.resolved : {};
       const res = await cacheTrackEntry(track, resolved);
       sendNativeMessage(res);
+      return;
+    }
+    if (msg.type === "generateMusic") {
+      const res = await orchestrateGeneratedMusic(msg);
+      sendNativeMessage(res);
+      return;
+    }
+    if (msg.type === "checkMusicGenStatus") {
+      const cfg = loadMinimaxConfig();
+      if (!cfg) {
+        sendNativeMessage({ ok: false, error: ht("host.error.noApiKey", msgLang) });
+        return;
+      }
+      sendNativeMessage({
+        ok: true,
+        model: cfg.model,
+        endpoint: cfg.endpoint,
+        hasApiKey: true,
+        cachedTotal: listCachedMusic().length,
+      });
       return;
     }
     if (msg.type === "getCachedTrack") {
@@ -2354,7 +2908,7 @@ readNativeMessageStream(async (msg) => {
       }
       sendNativeMessage({
         ok: true,
-        model: "mimo-v2-flash",
+        model: "mimo-v2.5-pro",
         endpoint: config.endpoint || "https://api.xiaomimimo.com/v1/chat/completions",
         hasApiKey: true,
       });

@@ -175,6 +175,51 @@ DJ 推荐语通过 TTS（Text-to-Speech）转换为语音播放。Host 按以下
 
 生成的 TTS 音频自动缓存到 `cache/tts/` 目录，文件名为文本内容的 SHA-1 哈希值。相同文本不会重复请求 API。Host 启动时懒加载一个本地 HTTP 服务（`127.0.0.1:<随机端口>`）用于向扩展传输缓存音频，绕过 Native Messaging 的消息大小限制。
 
+## 生成式音乐模式
+
+除了默认的网易云推荐，Claudefm 支持「生成式音乐模式」：由 MiniMax Music API 生成原创歌曲并缓存到本地，按心情/时间/氛围复用缓存或生成新歌。DJ 不再从网易云挑歌，而是为你「创作」歌曲。
+
+### 配置 MiniMax
+
+在本地数据目录下创建 `minimax-config.json`（可参考仓库中的 `host/minimax-config.template.json`）：
+
+- macOS：`~/Documents/Claudefm/minimax-config.json`
+- Linux：`~/.local/share/Claudefm/minimax-config.json`
+- Windows：`%APPDATA%\Claudefm\minimax-config.json`
+
+```json
+{
+  "provider": "minimax",
+  "api_key": "your-api-key-here",
+  "group_id": "your-group-id",
+  "endpoint": "https://api.minimax.cn/v1/music_generation",
+  "model": "music-3.0",
+  "audio_setting": { "sample_rate": 44100, "bitrate": 256000, "format": "mp3" }
+}
+```
+
+| 字段 | 说明 | 默认值 |
+|------|------|--------|
+| `provider` | 固定为 `minimax` | `minimax` |
+| `api_key` | MiniMax API 密钥（必填，为空则不启用生成式音乐） | — |
+| `group_id` | MiniMax 账户 group id | — |
+| `endpoint` | 音乐生成 API 地址 | `https://api.minimax.cn/v1/music_generation` |
+| `model` | 音乐生成模型 | `music-3.0` |
+| `audio_setting` | 音频参数（采样率、码率、格式） | `44100 / 256000 / mp3` |
+
+### 开启开关
+
+点击侧栏右上角齿轮打开设置面板，在「音乐模式」下打开「生成式音乐（AI 原创）」开关即可切换。关闭时回退为网易云推荐。偏好项保存为 `musicMode`（`generative` / `netease`）。
+
+### 音频缓存
+
+生成的歌曲自动缓存到 `cache/music/` 目录，文件名为生成参数的哈希值。命中缓存的歌曲直接复用，无需重复调用 API。Host 通过本地 HTTP 服务的 `/music/<hash>` 路由向扩展传输缓存音频。
+
+### 注意事项
+
+- MiniMax 音乐付费 API 自 2026-08-20 起对新用户关闭，仅历史付费用户可继续使用 `music-3.0` 模型。
+- 音乐生成较慢，因此采用「缓存优先 + 后台预生成」策略：优先复用本地缓存，仅在缺额时生成新歌，并在播放当前批次时后台预生成下一批，尽量降低等待。
+
 ## 高级安装选项
 
 默认情况下 `--extensionId` 即可完成安装。如需自定义数据目录或指定 Host 路径，可使用以下方式：
