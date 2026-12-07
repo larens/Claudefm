@@ -1959,7 +1959,9 @@ port.onMessage.addListener(async (msg) => {
     const context = String(msg.context || "");
     const raw = msg.error ? String(msg.error) : __t("未知错误");
     let message = __t("播放异常：{0}", {0: raw});
-    if (context === "resolveTrack") {
+    if (msg.classification && typeof window.__playbackFailureText === "function") {
+      message = window.__playbackFailureText(String(msg.classification), Boolean(msg.canRetry));
+    } else if (context === "resolveTrack") {
       message = raw.includes("NCM")
         ? __t("音乐搜索服务不可用，请先启动 NCM API")
         : __t("歌曲播放地址不可用，请稍后重试");

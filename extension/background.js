@@ -4,11 +4,14 @@ import {
   buildRecommendationFeedback,
   recordPlaybackFeedback,
 } from "./recommendation-feedback.js";
+import { classifyPlaybackFailure } from "./playback-diagnostics.js";
 
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
 const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
+const PLAYBACK_DIAGNOSTICS_KEY = "playbackDiagnosticsV1";
 const MAX_FEEDBACK_STATE_SIZE = 200;
+const MAX_PLAYBACK_DIAGNOSTICS = 100;
 
 const ports = new Set();
 const pendingLocationResolvers = new Map();
@@ -60,6 +63,18 @@ async function savePlaybackFeedbackState(state) {
     recent: Array.isArray(state?.recent) ? state.recent.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
   };
   await chrome.storage.local.set({ [PLAYBACK_FEEDBACK_KEY]: next });
+  return next;
+}
+
+async function getPlaybackDiagnosticsState() {
+  const stored = await chrome.storage.local.get(PLAYBACK_DIAGNOSTICS_KEY);
+  const state = stored?.[PLAYBACK_DIAGNOSTICS_KEY];
+  return Array.isArray(state) ? state : [];
+}
+
+async function savePlaybackDiagnosticsState(state) {
+  const next = Array.isArray(state) ? state.slice(-MAX_PLAYBACK_DIAGNOSTICS) : [];
+  await chrome.storage.local.set({ [PLAYBACK_DIAGNOSTICS_KEY]: next });
   return next;
 }
 
@@ -1042,6 +1057,27 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           await savePlaybackFeedbackState(next);
         } catch (error) {
           console.warn("[background] playback feedback save failed", error);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "playbackDiagnostic") {
+        try {
+          const classified = classifyPlaybackFailure(msg.event || msg);
+          const state = await getPlaybackDiagnosticsState();
+          await savePlaybackDiagnosticsState([...state, classified.event]);
+          broadcast({
+            type: "player.error",
+            error: classified.event.message,
+            context: classified.event.context,
+            audioError: classified.event.audioError,
+            streamUrl: classified.event.streamUrl,
+            classification: classified.classification,
+            canRetry: classified.canRetry,
+            publicMessage: classified.publicMessage,
+          });
+        } catch (error) {
+          console.warn("[background] playback diagnostic failed", error);
         }
         sendResponse({ ok: true });
         return;

@@ -334,9 +334,30 @@
     });
   }
 
+  function playbackFailureText(classification, canRetry) {
+    switch (classification) {
+      case "no-track":
+        return t("音乐搜索服务不可用，请先启动 NCM API");
+      case "no-url":
+      case "url-http":
+        return t("歌曲播放地址不可用，请稍后重试");
+      case "audio-load":
+        return canRetry
+          ? t("音频网络加载失败，请检查网络或播放地址")
+          : t("音频加载失败，已尝试切换下一首");
+      case "audio-decode":
+        return t("音频加载失败，已尝试切换下一首");
+      case "audio-other":
+        return t("音频播放失败，请检查浏览器音频权限或网络");
+      default:
+        return t("播放异常：{0}", { 0: String(classification || t("未知错误")) });
+    }
+  }
+
   window.__lang = lang;
   window.__t = t;
   window.__applyHtmlI18n = applyHtmlI18n;
+  window.__playbackFailureText = playbackFailureText;
 
   if (lang === "en") {
     document.documentElement.setAttribute("lang", "en");

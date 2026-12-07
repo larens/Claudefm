@@ -1,3 +1,5 @@
+import { classifyPlaybackFailure } from "./playback-diagnostics.js";
+
 const PLAYER_STATE_CACHE_KEY = "playerStateCacheV1";
 
 const audioA = new Audio();
@@ -28,6 +30,7 @@ let playbackFailureIndex = -1;
 let lastProgressBroadcastAt = 0;
 let activePlaybackStartedAt = 0;
 let activePlaybackFeedbackSent = false;
+let playbackDiagnostic = null;
 
 function cloneTrack(track) {
   if (!track || typeof track !== "object") return track;
@@ -111,6 +114,38 @@ async function sendPlaybackFeedback(event) {
   }
 }
 
+function startPlaybackDiagnostic(track) {
+  const name = String(track?.name || "").trim();
+  const artist = String(track?.artist || "").trim();
+  const retryCount =
+    playbackDiagnostic &&
+    playbackDiagnostic.track &&
+    playbackDiagnostic.track.name === name &&
+    playbackDiagnostic.track.artist === artist
+      ? playbackDiagnostic.retryCount || 0
+      : 0;
+  playbackDiagnostic = {
+    startedAt: Date.now(),
+    track: { name, artist },
+    stage: "resolve",
+    preloadStatus,
+    cacheHit: false,
+    retryCount,
+    resolvedAt: 0,
+    loadedAt: 0,
+    playedAt: 0,
+  };
+}
+
+async function sendPlaybackDiagnostic(input) {
+  try {
+    const classified = classifyPlaybackFailure(input);
+    await chrome.runtime.sendMessage({ type: "playbackDiagnostic", event: classified.event });
+  } catch (error) {
+    console.warn("[offscreen] playback diagnostic failed", error);
+  }
+}
+
 function currentMusicTrack() {
   const track = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
   return track && !isSpeechItem(track) && track.name && track.artist
@@ -160,7 +195,30 @@ async function continueAfterPlaybackFailure(index, error, context) {
   if (playbackFailureIndex === index) return snapshotState();
   playbackFailureIndex = index;
   const failedTrack = queue[index];
-  await emitError(error, context);
+  const stage =
+    context === "resolveTrack"
+      ? "resolve"
+      : context === "audio.play"
+        ? "audio.play"
+        : context === "audio.load" || context === "audio"
+          ? "audio.load"
+          : playbackDiagnostic?.stage || context;
+  await sendPlaybackDiagnostic({
+    ...(playbackDiagnostic || {}),
+    track: {
+      name: String(failedTrack?.name || "").trim(),
+      artist: String(failedTrack?.artist || "").trim(),
+    },
+    stage,
+    context,
+    message: error?.message ? String(error.message) : String(error || ""),
+    audioError: audioErrorDetails(),
+    streamUrl: failedTrack?.streamUrl || "",
+    preloadStatus,
+    cacheHit: Boolean(playbackDiagnostic?.cacheHit),
+    retryCount: Number(playbackDiagnostic?.retryCount || 0),
+  });
+  playbackDiagnostic = null;
   await invalidateTrackPlayback(failedTrack);
   if (index === queueIndex) {
     queueIndex = Math.max(-1, index - 1);
@@ -380,7 +438,8 @@ async function resolveTrack(track) {
     };
   }
   const res = await chrome.runtime.sendMessage({ type: "resolveTrack", track });
-  if (!res || !res.streamUrl) throw new Error("resolve failed");
+  if (!res) throw new Error("no result");
+  if (!res.streamUrl) throw new Error("missing streamUrl");
   return res;
 }
 
@@ -551,9 +610,12 @@ async function playAt(index) {
     return snapshotState();
   }
 
+  startPlaybackDiagnostic(track);
+
   if (await activatePreloadedTrack(index)) {
     playbackFailureCount = 0;
     markPlaybackStarted();
+    playbackDiagnostic = null;
     return snapshotState();
   }
   track = queue[index];
@@ -569,6 +631,12 @@ async function playAt(index) {
   }
   if (token !== playRequestToken) return snapshotState();
 
+  if (playbackDiagnostic) {
+    playbackDiagnostic.resolvedAt = Date.now();
+    playbackDiagnostic.cacheHit = Boolean(resolved?.provider === "cached") || hadCachedStreamUrl;
+    playbackDiagnostic.stage = "audio.load";
+  }
+
   const streamUrl = (resolved?.streamUrl || "").replace(/`/g, "").trim();
   if (!streamUrl) {
     return continueAfterPlaybackFailure(index, new Error("missing streamUrl"), "resolveTrack");
@@ -583,7 +651,11 @@ async function playAt(index) {
   activeAudio.load();
 
   const canPlay = await new Promise((resolve) => {
-    const onOk = () => { cleanup(); resolve(true); };
+    const onOk = () => {
+      if (playbackDiagnostic) playbackDiagnostic.loadedAt = Date.now();
+      cleanup();
+      resolve(true);
+    };
     const onErr = () => { cleanup(); resolve(false); };
     const cleanup = () => {
       activeAudio.removeEventListener("canplaythrough", onOk);
@@ -600,6 +672,7 @@ async function playAt(index) {
         queue[index] = { ...queue[index], streamUrl: "" };
         await invalidateTrackPlayback(track);
         await emitState("track:retry-resolve");
+        if (playbackDiagnostic) playbackDiagnostic.retryCount += 1;
         return playAt(index);
       }
       return continueAfterPlaybackFailure(index, new Error("audio source load failed"), "audio.load");
@@ -613,6 +686,8 @@ async function playAt(index) {
     return continueAfterPlaybackFailure(index, error, "audio.play");
   }
   if (token !== playRequestToken) return snapshotState();
+  if (playbackDiagnostic) playbackDiagnostic.playedAt = Date.now();
+  playbackDiagnostic = null;
   playbackFailureCount = 0;
   markPlaybackStarted();
   schedulePreloadForNextTrack();
@@ -805,6 +880,7 @@ async function resetPlayer() {
   preloadIndex = -1;
   preloadStatus = "idle";
   segueSpokenInQueue = 0;
+  playbackDiagnostic = null;
   resetLyricSegment();
   await emitState("player:reset");
   return snapshotState();
