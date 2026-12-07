@@ -303,6 +303,18 @@ node host/install.mjs --config host/install-linux.json
 - 在设置面板中检查"网易云 API 地址"是否正确
 - 部分付费歌曲需要登录网易云账号才能获取播放链接；未登录时大部分免费歌曲可正常播放
 
+- 播放测试前的验证清单
+- 运行以下命令确认本地 NCM 服务可访问，且核心测试与改动均通过：
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:3000/
+node --test extension/recommendation-feedback.test.mjs
+node --test host/host-prompt.test.cjs
+git diff --check
+```
+
+- HTTP 返回 `200` 表示本地 NCM 服务可访问；返回非 200 时，先执行 `npm start` 再开始播放测试。
+
 - DJ 推荐语没有声音
 - 确认 `tts-config.json` 中的 `api_key` 已填写
 - 确认文件路径正确（macOS 默认 `~/Documents/Claudefm/tts-config.json`）
