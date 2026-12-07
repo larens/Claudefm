@@ -536,6 +536,10 @@ function buildPrompt(input) {
   const forceRecommend = Boolean(input.forceRecommend);
   const likedTracks = Array.isArray(input.likedTracks) ? input.likedTracks : [];
   const dislikedTracks = Array.isArray(input.dislikedTracks) ? input.dislikedTracks : [];
+  const recentTracks = Array.isArray(input.recentTracks) ? input.recentTracks : [];
+  const recentCompletedTracks = Array.isArray(input.recentCompletedTracks) ? input.recentCompletedTracks : [];
+  const recentSkippedTracks = Array.isArray(input.recentSkippedTracks) ? input.recentSkippedTracks : [];
+  const feedbackSummary = String(input.feedbackSummary || "").trim();
   const lang = input.lang || "zh";
   const isEn = lang === "en";
   const listFile = readListFile();
@@ -568,6 +572,7 @@ function buildPrompt(input) {
     ht("host.djNoMusic", lang),
     ht("host.djDislikedConstraint", lang),
     ht("host.djLikedPreference", lang),
+    ht("host.djPlaybackLearning", lang),
     ht("host.djOutputFormat", lang),
     ht("host.djMemoryHint", lang),
     force ? ht("host.djProfileRefresh", lang) : ""
@@ -586,6 +591,18 @@ function buildPrompt(input) {
     "",
     isEn ? "[dislikedTracks (disliked)]" : "【dislikedTracks（踩）】",
     fmtTracks(dislikedTracks) || empty,
+    "",
+    isEn ? "[Recently Played Tracks]" : "【最近播放歌曲】",
+    fmtTracks(recentTracks) || empty,
+    "",
+    isEn ? "[Completed Tracks]" : "【完整播放过的歌曲】",
+    fmtTracks(recentCompletedTracks) || empty,
+    "",
+    isEn ? "[Skipped Tracks]" : "【很快跳过的歌曲】",
+    fmtTracks(recentSkippedTracks) || empty,
+    "",
+    isEn ? "[Playback Feedback Summary]" : "【播放反馈摘要】",
+    feedbackSummary || empty,
     "",
     isEn ? "[Playlist History (list.md summary)]" : "【历史播放歌单（list.md 摘要）】",
     listMd.trim() || empty,
@@ -1024,13 +1041,28 @@ function loadTtsConfig() {
   if (!data || typeof data !== "object") return null;
   const apiKey = String(data.api_key || "").trim();
   if (!apiKey) return null;
+  const configuredModel = String(data.tts_model || data.model || "").trim();
+  const ttsModel = /^mimo-v2\.5-tts$/i.test(configuredModel) ? configuredModel : "mimo-v2.5-tts";
   return {
     provider: String(data.provider || "mimo").trim(),
     apiKey,
     endpoint: String(data.endpoint || "https://api.xiaomimimo.com/v1/chat/completions").trim(),
-    model: String(data.model || "mimo-v2.5-tts").trim(),
+    model: ttsModel,
     voice: String(data.voice || "冰糖").trim(),
     style: String(data.style || "").trim(),
+  };
+}
+
+function loadChatConfig() {
+  const base = loadTtsConfig();
+  if (!base) return null;
+  const p = getClaudefmFolder();
+  const chatPath = path.join(p, "chat-config.json");
+  const data = safeJsonLoad(chatPath);
+  return {
+    apiKey: base.apiKey,
+    endpoint: String((data && data.endpoint) || base.endpoint || "https://api.xiaomimimo.com/v1/chat/completions").trim(),
+    model: String((data && data.model) || "mimo-v2.6-pro").trim(),
   };
 }
 
@@ -1161,6 +1193,15 @@ function listCachedMusic() {
   return Object.values(index.tracks);
 }
 
+function isMusicApiUnavailable(error) {
+  const message = String((error && error.message) || error || "");
+  return /\b(?:410|2153|no longer available|unavailable)\b/i.test(message);
+}
+
+function musicProviderLabel(cfg) {
+  return cfg && cfg.provider ? String(cfg.provider).trim() : "minimax";
+}
+
 // 调用 MiniMax 音乐生成 API：输入歌词+风格，返回音频 buffer
 async function minimaxGenerateMusic(config, params) {
   const cfg = config || loadMinimaxConfig();
@@ -1283,6 +1324,10 @@ function buildMusicIdeaPrompt(input) {
   const profile = String((input && input.profileSummary) || "").trim();
   const likedTracks = Array.isArray(input && input.likedTracks) ? input.likedTracks : [];
   const dislikedTracks = Array.isArray(input && input.dislikedTracks) ? input.dislikedTracks : [];
+  const recentTracks = Array.isArray(input && input.recentTracks) ? input.recentTracks : [];
+  const recentCompletedTracks = Array.isArray(input && input.recentCompletedTracks) ? input.recentCompletedTracks : [];
+  const recentSkippedTracks = Array.isArray(input && input.recentSkippedTracks) ? input.recentSkippedTracks : [];
+  const feedbackSummary = String((input && input.feedbackSummary) || "").trim();
   const memMd = readMusicMemoryFile();
   const empty = ht("host.empty", lang);
 
@@ -1304,6 +1349,7 @@ function buildMusicIdeaPrompt(input) {
         `Based on the user's taste profile, mood, time of day and atmosphere, design ${count} original song idea(s).`,
         "For each idea provide: a title, a style description (comma-separated moods/genres/scenes, fed to a music model), and lyrics (use \\n between lines, structure tags like [verse]/[chorus] are supported). For instrumental pieces set instrumental=true and leave lyrics empty.",
         "Match the songs to the user's liked styles, avoid what they disliked, and fit the current mood/time/weather.",
+        "Upweight artists/styles from completed tracks; downweight or avoid an artist whose songs were repeatedly skipped. Keep roughly 70% familiar picks and 30% light exploration.",
         "segue is a 100-200 word spoken radio intro about emotion & atmosphere, never mention titles.",
         "mood is a single core mood tag you infer from the conversation and scene.",
         "Output strict JSON per the schema.",
@@ -1313,6 +1359,7 @@ function buildMusicIdeaPrompt(input) {
         `请结合用户的音乐偏好画像、当前心情、时间段与氛围，设计 ${count} 个原创歌曲创意。`,
         "每个创意包含：title（歌曲名）、style（风格/情绪/场景的逗号分隔描述，会喂给音乐生成模型，<=200字）、lyrics（歌词，用 \\n 分行，可用 [verse]/[chorus] 等结构标签）。若做纯音乐则 instrumental=true 且 lyrics 留空。",
         "创作要贴合用户喜欢的风格、规避其踩过的风格，并契合当前心情/时间/天气氛围。",
+        "参考【完整播放过的歌曲】为同艺人/同风格加权；同一艺人有多首歌被很快跳过时，降低或避开该艺人。整体保持约 70% 贴合历史偏好、30% 适度探索。",
         "segue 是 100-200 字电台口播推荐语，描写情绪与氛围，绝不出现歌名。",
         "mood 是你从对话和场景中推断出的一个核心心情标签。",
         "严格按 schema 输出 JSON。",
@@ -1329,6 +1376,18 @@ function buildMusicIdeaPrompt(input) {
     "",
     isEn ? "[dislikedTracks (disliked)]" : "【dislikedTracks（踩）】",
     fmtTracks(dislikedTracks) || empty,
+    "",
+    isEn ? "[Recently Played Tracks]" : "【最近播放歌曲】",
+    fmtTracks(recentTracks) || empty,
+    "",
+    isEn ? "[Completed Tracks]" : "【完整播放过的歌曲】",
+    fmtTracks(recentCompletedTracks) || empty,
+    "",
+    isEn ? "[Skipped Tracks]" : "【很快跳过的歌曲】",
+    fmtTracks(recentSkippedTracks) || empty,
+    "",
+    isEn ? "[Playback Feedback Summary]" : "【播放反馈摘要】",
+    feedbackSummary || empty,
     "",
     isEn ? "[Memory File (music.md summary)]" : "【历史记忆文件（music.md 摘要）】",
     (memMd || "").trim() || empty,
@@ -1386,7 +1445,7 @@ async function runMusicIdea(prompt, schema, lang, preferences) {
   return await runWithLocalAiTool(resolved.tool, prompt, schema);
 }
 
-async function mimoTtsSynthesize(text, config) {
+async function mimoTtsSynthesize(text, config, format = "mp3") {
   let s = String(text || "").trim();
   if (!s) return { ok: false, error: "empty text" };
   if (s.length > 2000) s = s.slice(0, 2000);
@@ -1403,7 +1462,7 @@ async function mimoTtsSynthesize(text, config) {
     model: config.model || "mimo-v2.5-tts",
     messages,
     audio: {
-      format: "wav",
+      format,
       voice: config.voice || "冰糖",
     },
   });
@@ -1432,10 +1491,8 @@ async function mimoTtsSynthesize(text, config) {
       return { ok: false, error: "mimo returned no audio data" };
     }
 
-    // MiMo returns wav, convert to mp3-compatible base64 for browser playback
-    // Actually browser Audio can play wav directly, so just return it
     console.error(`[mimo] tts success: audio base64 length=${audioData.length}`);
-    return { ok: true, audio: { mime: "audio/wav", base64: audioData } };
+    return { ok: true, audio: { mime: format === "wav" ? "audio/wav" : "audio/mpeg", base64: audioData } };
   } catch (e) {
     return { ok: false, error: `mimo request failed: ${e.message || e}` };
   }
@@ -1511,12 +1568,12 @@ async function runPodcastScript(prompt, lang) {
 }
 
 async function runMiMoChat(prompt, schema, lang) {
-  const config = loadTtsConfig();
+  const config = loadChatConfig();
   if (!config || !config.apiKey) {
     return { ok: false, error: ht("host.error.cloudUnavailable", lang) };
   }
 
-  const model = "mimo-v2.5-pro";
+  const model = config.model;
   const endpoint = config.endpoint || "https://api.xiaomimimo.com/v1/chat/completions";
 
   const isEn = lang === "en";
@@ -1600,7 +1657,7 @@ function getCachedTts(text) {
   if (!fs.existsSync(p)) return { ok: true, hit: false };
   try {
     const size = fs.statSync(p).size;
-    if (size <= 0 || size > 4 * 1024 * 1024) return { ok: true, hit: false };
+    if (size <= 0 || size > 700 * 1024) return { ok: true, hit: false };
     const buf = fs.readFileSync(p);
     const b64 = buf.toString("base64");
     // Detect format: WAV starts with "RIFF", MP3 starts with "ID3" or sync word 0xFF
@@ -1612,8 +1669,53 @@ function getCachedTts(text) {
   }
 }
 
+function audioToDataUrl(audio) {
+  const b64 = audio && audio.base64 ? String(audio.base64) : "";
+  if (!b64) return "";
+  const mime = audio?.mime || "audio/mpeg";
+  return `data:${mime};base64,${b64}`;
+}
+
 let mediaServerPort = 0;
 let mediaServerStarting = null;
+let ncmServerStarting = null;
+
+function ensureNcmServer() {
+  if (ncmServerStarting) return ncmServerStarting;
+  ncmServerStarting = (async () => {
+    const port = 3000;
+    try {
+      const health = await fetch(`http://localhost:${port}/cloudsearch?keywords=test&limit=1`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (health.ok) return port;
+    } catch {}
+
+    const entry = path.resolve(__dirname, "..", "services", "ncm-api", "start.cjs");
+    if (!fs.existsSync(entry)) return 0;
+    const child = spawn(process.execPath, [entry], {
+      cwd: path.dirname(entry),
+      stdio: "ignore",
+      detached: true,
+      env: buildExecEnv(),
+    });
+    child.unref();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const resp = await fetch(`http://localhost:${port}/cloudsearch?keywords=test&limit=1`, {
+          signal: AbortSignal.timeout(1000),
+        });
+        if (resp.ok) return port;
+      } catch {}
+    }
+    return 0;
+  })().catch(() => 0);
+  ncmServerStarting.finally(() => {
+    ncmServerStarting = null;
+  });
+  return ncmServerStarting;
+}
 
 function ensureMediaServer() {
   if (mediaServerPort) return Promise.resolve(mediaServerPort);
@@ -1912,31 +2014,81 @@ async function getCachedCoverUrls(tracks) {
   return { ok: true, covers: result };
 }
 
+async function runLimited(items, limit, worker) {
+  const list = Array.isArray(items) ? items : [];
+  const results = new Array(list.length);
+  let cursor = 0;
+  async function run() {
+    while (cursor < list.length) {
+      const index = cursor++;
+      results[index] = await worker(list[index], index);
+    }
+  }
+  const workers = Math.min(Math.max(1, limit), list.length);
+  await Promise.all(Array.from({ length: workers }, run));
+  return results;
+}
+
 async function cleanupExpiredCache() {
   const folders = ensureCacheFolders();
   const indexPath = path.join(folders.base, "index.json");
   const index = safeJsonLoad(indexPath);
   if (!index || typeof index !== "object") return { ok: true, cleaned: 0 };
 
-  let cleaned = 0;
-  const keys = Object.keys(index);
-  for (const key of keys) {
-    const ref = index[key];
-    if (!ref || typeof ref !== "object") continue;
+  const entries = Object.entries(index);
+  const port = mediaServerPort || (await ensureMediaServer());
+
+  const invalidFlags = await runLimited(entries, 6, async ([key, ref]) => {
+    if (!ref || typeof ref !== "object") return true;
     const metaPath = ref.metaPath || path.join(folders.tracks, `${ref.id}.json`);
     const meta = safeJsonLoad(metaPath);
-    if (!meta) {
-      delete index[key];
-      cleaned++;
-      continue;
+    if (!meta) return true;
+    const streamUrl = String(meta.streamUrl || "").trim();
+    if (!streamUrl) return true;
+
+    try {
+      const url = new URL(streamUrl);
+      if (url.pathname.startsWith("/tts/")) {
+        const hash = path.basename(url.pathname);
+        return !fs.existsSync(path.join(folders.tts, `${hash}.mp3`)) && !fs.existsSync(path.join(folders.tts, `${hash}.wav`));
+      }
+      if (url.hostname === "127.0.0.1" || url.hostname === "localhost") {
+        if (url.pathname.startsWith("/music/")) {
+          const id = path.basename(url.pathname);
+          const localPath = path.join(folders.music, id);
+          return !port || !fs.existsSync(localPath) || fs.statSync(localPath).size <= 0;
+        }
+        if (!url.pathname.startsWith("/audio/proxy")) return true;
+      }
+    } catch {
+      return true;
     }
-    const streamUrl = meta.streamUrl || "";
-    if (!streamUrl) {
-      try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath); } catch {}
-      delete index[key];
-      cleaned++;
+
+    if (!/^https?:\/\//i.test(streamUrl)) return true;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const resp = await fetch(streamUrl, { headers: { Range: "bytes=0-31" }, signal: controller.signal });
+      clearTimeout(timer);
+      const contentType = String(resp.headers.get("content-type") || "").toLowerCase();
+      const invalid = !resp.ok || (!contentType.includes("audio") && !contentType.includes("octet-stream"));
+      await resp.body?.cancel();
+      return invalid;
+    } catch {
+      return true;
     }
-  }
+  });
+
+  let cleaned = 0;
+  entries.forEach(([key, ref], entryIndex) => {
+    if (!invalidFlags[entryIndex]) return;
+    const metaPath = ref?.metaPath || path.join(folders.tracks, `${ref?.id}.json`);
+    try {
+      if (metaPath && fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+    } catch {}
+    delete index[key];
+    cleaned++;
+  });
   if (cleaned > 0) safeJsonWrite(indexPath, index);
   return { ok: true, cleaned };
 }
@@ -2392,9 +2544,6 @@ function prependListSection(input) {
 async function orchestrateGeneratedMusic(msg) {
   const lang = msg && msg.lang ? String(msg.lang) : "zh";
   const cfg = loadMinimaxConfig();
-  if (!cfg) {
-    return { ok: false, error: ht ? "minimax-config.json 未配置或缺少 api_key" : "minimax not configured" };
-  }
   const mode = msg && msg.mode === "prefill" ? "prefill" : "pickOrGenerate";
   const want = Math.max(1, Math.min(4, Number(msg && msg.count) || (mode === "prefill" ? 2 : 3)));
   const maxGenerate = Math.max(0, Math.min(4, Number(msg && msg.maxGenerate) != null ? Number(msg.maxGenerate) : (mode === "prefill" ? want : 2)));
@@ -2422,6 +2571,10 @@ async function orchestrateGeneratedMusic(msg) {
     profileSummary,
     likedTracks: (msg && msg.likedTracks) || [],
     dislikedTracks: (msg && msg.dislikedTracks) || [],
+    recentTracks: (msg && msg.recentTracks) || [],
+    recentCompletedTracks: (msg && msg.recentCompletedTracks) || [],
+    recentSkippedTracks: (msg && msg.recentSkippedTracks) || [],
+    feedbackSummary: (msg && msg.feedbackSummary) || "",
     text: (msg && msg.text) || "",
   });
   const ideaResp = await runMusicIdea(ideaPrompt, buildMusicIdeaSchema(), lang, preferences);
@@ -2450,10 +2603,11 @@ async function orchestrateGeneratedMusic(msg) {
   const bucketMeta = { mood: inferredMood, timeSeg, weather };
   const usedIds = [];
   const play = [];
-  const port = await ensureMediaServer();
+  let lastGenerationError = "";
 
   // 2) 先尽量用缓存填充（pickOrGenerate 模式）
   if (mode === "pickOrGenerate") {
+    const port = await ensureMediaServer();
     while (play.length < want) {
       const picked = pickCachedMusic(buildMusicCacheKey({ ...bucketMeta, style: "", lyrics: "" }).bucket, usedIds);
       if (!picked.hit) break;
@@ -2462,7 +2616,7 @@ async function orchestrateGeneratedMusic(msg) {
       play.push({
         name: e.title || "Generated",
         artist: (msg && msg.djName) || "Claudefm",
-        provider: "minimax",
+        provider: musicProviderLabel(cfg),
         streamUrl: port ? `http://127.0.0.1:${port}/music/${picked.id}` : "",
         durationMs: e.durationMs || 0,
         generated: true,
@@ -2485,9 +2639,15 @@ async function orchestrateGeneratedMusic(msg) {
     else if (fs.existsSync(path.join(folders.music, `${id}.wav`))) existsExt = "wav";
 
     if (!existsExt) {
+      if (!cfg) {
+        lastGenerationError = "minimax-config.json 未配置或缺少 api_key";
+        break;
+      }
       const gen = await minimaxGenerateMusic(cfg, { style: idea.style, lyrics: idea.lyrics, instrumental: idea.instrumental });
       if (!gen.ok) {
-        console.error(`[minimax] generate failed for "${idea.title}": ${gen.error}`);
+        lastGenerationError = gen.error || "";
+        console.error(`[${musicProviderLabel(cfg)}] generate failed for "${idea.title}": ${gen.error}`);
+        if (isMusicApiUnavailable(lastGenerationError)) break;
         continue;
       }
       const cached = cacheMusicAudio(id, bucket, gen.buffer, {
@@ -2495,7 +2655,8 @@ async function orchestrateGeneratedMusic(msg) {
         mood: inferredMood, timeSeg, weather, durationMs: gen.durationMs,
       }, gen.ext);
       if (!cached.ok) {
-        console.error(`[minimax] cache write failed for "${idea.title}": ${cached.error}`);
+        console.error(`[${musicProviderLabel(cfg)}] cache write failed for "${idea.title}": ${cached.error}`);
+        lastGenerationError = cached.error || "";
         continue;
       }
       existsExt = gen.ext;
@@ -2507,7 +2668,7 @@ async function orchestrateGeneratedMusic(msg) {
       play.push({
         name: idea.title,
         artist: (msg && msg.djName) || "Claudefm",
-        provider: "minimax",
+        provider: musicProviderLabel(cfg),
         streamUrl: port ? `http://127.0.0.1:${port}/music/${id}` : "",
         durationMs: 0,
         generated: true,
@@ -2516,12 +2677,15 @@ async function orchestrateGeneratedMusic(msg) {
     }
   }
 
+  const port = await ensureMediaServer();
   const result = {
     say: say || (lang === "en" ? "Let me compose something just for you." : "让我为你现场创作几首歌。"),
     segue: segue || (lang === "en" ? "Music made for this very moment." : "为此刻量身创作的旋律。"),
     play,
     memory,
     mood: inferredMood,
+    generationUnavailable: play.length === 0,
+    generationError: play.length === 0 ? lastGenerationError : "",
   };
 
   return {
@@ -2531,6 +2695,8 @@ async function orchestrateGeneratedMusic(msg) {
     generatedCount,
     generated: generatedMeta,
     cachedTotal: listCachedMusic().length,
+    generationUnavailable: play.length === 0,
+    generationError: play.length === 0 ? lastGenerationError : "",
     profileSummary: applyMemory(profileSummary, memory),
   };
 }
@@ -2685,6 +2851,9 @@ readNativeMessageStream(async (msg) => {
   try {
     if (!msg || typeof msg !== "object") return;
     const msgLang = msg.lang || "zh";
+    if (["chat", "nextBatch", "welcome", "tts", "resolveTrack", "cacheTrack", "cleanupExpiredCache"].includes(msg.type)) {
+      await ensureNcmServer();
+    }
     if (msg.type === "cacheTrack") {
       const track = msg.track && typeof msg.track === "object" ? msg.track : {};
       const resolved = msg.resolved && typeof msg.resolved === "object" ? msg.resolved : {};
@@ -2818,13 +2987,11 @@ readNativeMessageStream(async (msg) => {
         return;
       }
 
-      // 1) 缓存命中 — 通过本地 HTTP 服务返回 URL，避免 native messaging 大小限制
+      // 1) 缓存命中 — 短音频直接返回，避免一次性宿主退出后 URL 失效
       const cached = getCachedTts(text);
       if (cached.ok && cached.hit) {
-        const hash = sha1Hex(text);
-        const serverUrl = await getMediaServerUrl(`/tts/${hash}`);
-        console.error(`[tts] cache hit for text=${text.slice(0, 40)}, url=${serverUrl}`);
-        sendNativeMessage({ ok: true, audioUrl: serverUrl, provider: "cache", path: cached.path || "" });
+        console.error(`[tts] cache hit for text=${text.slice(0, 40)}`);
+        sendNativeMessage({ ok: true, audioUrl: audioToDataUrl(cached.audio), provider: "cache", path: cached.path || "" });
         return;
       }
 
@@ -2837,9 +3004,7 @@ readNativeMessageStream(async (msg) => {
         console.error(`[tts] mimo response: ok=${resp.ok}, error=${resp.error || ""}`);
         if (resp.ok) {
           cacheTtsAudio(text, resp.audio.base64);
-          const hash = sha1Hex(text);
-          const serverUrl = await getMediaServerUrl(`/tts/${hash}`);
-          sendNativeMessage({ ok: true, audioUrl: serverUrl, provider: "mimo" });
+          sendNativeMessage({ ok: true, audioUrl: audioToDataUrl(resp.audio), provider: "mimo" });
           return;
         }
       }
@@ -2866,14 +3031,12 @@ readNativeMessageStream(async (msg) => {
             lastError = "invalid audio base64";
             continue;
           }
-          if (buf.length > 4 * 1024 * 1024) {
-            lastError = "audio too large";
+          if (b64.length > 700 * 1024) {
+            lastError = "audio too large for native response";
             continue;
           }
           cacheTtsAudio(text, b64);
-          const hash = sha1Hex(text);
-          const serverUrl = await getMediaServerUrl(`/tts/${hash}`);
-          sendNativeMessage({ ok: true, audioUrl: serverUrl, provider: "claude_tts", model: m });
+          sendNativeMessage({ ok: true, audioUrl: audioToDataUrl({ mime: guessed, base64: b64 }), provider: "claude_tts", model: m });
           return;
         }
         sendNativeMessage({ ok: false, error: lastError || "tts synthesis failed", modelsTried: tried });
@@ -2906,10 +3069,11 @@ readNativeMessageStream(async (msg) => {
         sendNativeMessage({ ok: false, error: ht("host.error.noApiKey", msgLang) });
         return;
       }
+      const chatConfig = loadChatConfig();
       sendNativeMessage({
         ok: true,
-        model: "mimo-v2.5-pro",
-        endpoint: config.endpoint || "https://api.xiaomimimo.com/v1/chat/completions",
+        model: chatConfig?.model || "mimo-v2.6-pro",
+        endpoint: chatConfig?.endpoint || "https://api.xiaomimimo.com/v1/chat/completions",
         hasApiKey: true,
       });
       return;
@@ -2965,6 +3129,9 @@ readNativeMessageStream(async (msg) => {
       const likedTracks = Array.isArray(msg.likedTracks) ? msg.likedTracks : [];
       const dislikedTracks = Array.isArray(msg.dislikedTracks) ? msg.dislikedTracks : [];
       const recentTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
+      const recentCompletedTracks = Array.isArray(msg.recentCompletedTracks) ? msg.recentCompletedTracks : [];
+      const recentSkippedTracks = Array.isArray(msg.recentSkippedTracks) ? msg.recentSkippedTracks : [];
+      const feedbackSummary = String(msg.feedbackSummary || "").trim();
 
       const listFile = readListFile();
       const listMd = listFile && listFile.ok ? String(listFile.content || "") : "";
@@ -2996,6 +3163,7 @@ readNativeMessageStream(async (msg) => {
         ht("host.nextBatch.recommendHint", lang),
         ht("host.djDislikedConstraint", lang),
         ht("host.djLikedPreference", lang),
+        ht("host.djPlaybackLearning", lang),
         ht("host.djOutputFormat", lang),
         ht("host.djMemoryHint", lang),
         "",
@@ -3007,6 +3175,15 @@ readNativeMessageStream(async (msg) => {
         "",
         isEn ? "[Recently Played Tracks]" : "【刚才已播放的歌曲】",
         recentTracksText,
+        "",
+        isEn ? "[Completed Tracks]" : "【完整播放过的歌曲】",
+        fmtTracks(recentCompletedTracks) || empty,
+        "",
+        isEn ? "[Skipped Tracks]" : "【很快跳过的歌曲】",
+        fmtTracks(recentSkippedTracks) || empty,
+        "",
+        isEn ? "[Playback Feedback Summary]" : "【播放反馈摘要】",
+        feedbackSummary || empty,
         "",
         isEn ? "[Playlist History (list.md summary)]" : "【历史播放歌单（list.md 摘要）】",
         listMd.trim() || empty,
@@ -3193,7 +3370,7 @@ readNativeMessageStream(async (msg) => {
           }
           const mimoCfg = loadTtsConfig();
           if (mimoCfg) {
-            const resp = await mimoTtsSynthesize(chunk, mimoCfg);
+            const resp = await mimoTtsSynthesize(chunk, mimoCfg, "wav");
             if (resp.ok && resp.audio?.base64) {
               const buf = Buffer.from(resp.audio.base64, "base64");
               cacheTtsAudio(chunk, resp.audio.base64);

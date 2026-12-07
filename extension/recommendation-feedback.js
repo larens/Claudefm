@@ -1,0 +1,265 @@
+const MAX_FEEDBACK_ITEMS = 100;
+const MAX_RECENT_ITEMS = 100;
+const ARTIST_BLOCK_SCORE = -2;
+const DEFAULT_EXPLORE_RATIO = 0.3;
+
+function normalizeTrack(track) {
+  if (!track || typeof track !== "object") return null;
+  const name = String(track.name || "").trim();
+  const artist = String(track.artist || "").trim();
+  return name && artist ? { name, artist } : null;
+}
+
+function normalizeVoteKey(value) {
+  return String(value || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[\s\-_–—·•、，,。.!！?？'"“”‘’()（）【】[\]{}<>《》:：;；/\\|]+/g, "");
+}
+
+function trackKey(track) {
+  return `${normalizeVoteKey(track?.name)}|${normalizeVoteKey(track?.artist)}`;
+}
+
+function artistKey(track) {
+  return normalizeVoteKey(track?.artist);
+}
+
+function pushUnique(items, track, limit) {
+  const key = trackKey(track);
+  const existing = items.findIndex((item) => trackKey(item) === key);
+  if (existing >= 0) items.splice(existing, 1);
+  items.push(track);
+  if (items.length > limit) items.splice(0, items.length - limit);
+}
+
+function safeArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function feedbackState(input) {
+  const state = input && typeof input === "object" ? input : {};
+  return {
+    completed: safeArray(state.completed),
+    skipped: safeArray(state.skipped),
+    recent: safeArray(state.recent),
+  };
+}
+
+export function recordPlaybackFeedback(currentState, event) {
+  const state = feedbackState(currentState);
+  const track = normalizeTrack(event?.track);
+  if (!track) return state;
+
+  const at = Number.isFinite(event?.at) ? event.at : Date.now();
+  if (event?.type === "completed") {
+    pushUnique(
+      state.completed,
+      { ...track, at },
+      MAX_FEEDBACK_ITEMS
+    );
+    pushUnique(state.recent, track, MAX_RECENT_ITEMS);
+    return state;
+  }
+
+  if (event?.type === "skipped") {
+    pushUnique(
+      state.skipped,
+      {
+        ...track,
+        at,
+        listenedMs: Number.isFinite(event?.listenedMs)
+          ? Math.max(0, event.listenedMs)
+          : 0,
+      },
+      MAX_FEEDBACK_ITEMS
+    );
+    pushUnique(state.recent, track, MAX_RECENT_ITEMS);
+  }
+
+  return state;
+}
+
+export function buildRecommendationFeedback(currentState, votes = {}) {
+  const state = feedbackState(currentState);
+  const likedTracks = [];
+  const dislikedTracks = [];
+  const voteMap = votes && typeof votes === "object" ? votes : {};
+
+  Object.entries(voteMap).forEach(([key, value]) => {
+    const vote = Number(value);
+    if (vote !== 1 && vote !== -1) return;
+    const parts = String(key || "").split("|");
+    if (parts.length < 2) return;
+    const track = {
+      name: String(parts[0] || "").trim(),
+      artist: String(parts[1] || "").trim(),
+    };
+    if (!track.name || !track.artist) return;
+    if (vote === 1) pushUnique(likedTracks, track, 50);
+    else pushUnique(dislikedTracks, track, 50);
+  });
+
+  return {
+    likedTracks,
+    dislikedTracks,
+    recentTracks: state.recent.slice(-20).map(normalizeTrack).filter(Boolean),
+    recentCompletedTracks: state.completed
+      .slice(-20)
+      .map(normalizeTrack)
+      .filter(Boolean),
+    recentSkippedTracks: state.skipped
+      .slice(-20)
+      .map(normalizeTrack)
+      .filter(Boolean),
+  };
+}
+
+function addArtistScores(scores, tracks, delta) {
+  safeArray(tracks).forEach((track) => {
+    const key = artistKey(track);
+    if (!key) return;
+    scores.set(key, (scores.get(key) || 0) + delta);
+  });
+}
+
+export function buildArtistAffinity({
+  completedTracks = [],
+  skippedTracks = [],
+  likedTracks = [],
+  dislikedTracks = [],
+} = {}) {
+  const scores = new Map();
+  addArtistScores(scores, likedTracks, 2);
+  addArtistScores(scores, completedTracks, 1);
+  addArtistScores(scores, skippedTracks, -1);
+  addArtistScores(scores, dislikedTracks, -2);
+
+  const familiarArtists = new Set();
+  const rejectedArtists = new Set();
+  scores.forEach((score, key) => {
+    if (score >= 1) familiarArtists.add(key);
+    if (score <= ARTIST_BLOCK_SCORE) rejectedArtists.add(key);
+  });
+
+  return {
+    score(track) {
+      return scores.get(artistKey(track)) || 0;
+    },
+    familiarArtists,
+    rejectedArtists,
+    size: scores.size,
+  };
+}
+
+function rankForExploration(tracks, affinity, exploreRatio) {
+  const list = safeArray(tracks);
+  if (list.length < 2 || !affinity || !affinity.size) return list;
+
+  const familiar = [];
+  const exploration = [];
+  list.forEach((track, index) => {
+    const score = affinity.score(track);
+    const item = { track, score, index };
+    if (score > 0) familiar.push(item);
+    else exploration.push(item);
+  });
+  if (!familiar.length || !exploration.length) return list;
+
+  familiar.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  const ratio = Math.min(0.5, Math.max(0, Number(exploreRatio)));
+  const plannedExploration = Math.max(
+    1,
+    Math.min(exploration.length, Math.round(list.length * ratio))
+  );
+  const ranked = [];
+  let familiarIndex = 0;
+  let explorationIndex = 0;
+  let explorationUsed = 0;
+
+  for (let index = 0; index < list.length; index++) {
+    const targetExploration = Math.round(((index + 1) / list.length) * plannedExploration);
+    const wantExploration =
+      explorationUsed < plannedExploration && targetExploration > explorationUsed;
+    if (wantExploration) {
+      ranked.push(exploration[explorationIndex++].track);
+      explorationUsed += 1;
+    } else if (familiarIndex < familiar.length) {
+      ranked.push(familiar[familiarIndex++].track);
+    } else if (explorationIndex < exploration.length) {
+      ranked.push(exploration[explorationIndex++].track);
+    }
+  }
+  return ranked;
+}
+
+export function applyRecommendationFilter(
+  tracks,
+  {
+    votes = {},
+    recentTracks = [],
+    queuedTracks = [],
+    completedTracks = [],
+    skippedTracks = [],
+    likedTracks = [],
+    dislikedTracks = [],
+    exploreRatio = DEFAULT_EXPLORE_RATIO,
+  } = {}
+) {
+  const voteMap = votes && typeof votes === "object" ? votes : {};
+  const recentKeys = new Set(safeArray(recentTracks).map(trackKey));
+  const queuedKeys = new Set(safeArray(queuedTracks).map(trackKey));
+  const dislikedKeys = new Set();
+  const likedKeys = new Set(safeArray(likedTracks).map(trackKey));
+  const affinity = buildArtistAffinity({
+    completedTracks,
+    skippedTracks,
+    likedTracks,
+    dislikedTracks,
+  });
+
+  Object.entries(voteMap).forEach(([key, value]) => {
+    if (Number(value) !== -1) return;
+    const parts = String(key || "").split("|");
+    if (parts.length < 2) return;
+    dislikedKeys.add(key);
+  });
+
+  const seen = new Set();
+  const filtered = safeArray(tracks).filter((track) => {
+    const normalized = normalizeTrack(track);
+    if (!normalized) return false;
+    const key = trackKey(normalized);
+    if (seen.has(key)) return false;
+    if (Number(voteMap[key]) === -1) return false;
+    if (dislikedKeys.has(key)) return false;
+    if (affinity.rejectedArtists.has(artistKey(normalized))) return false;
+    if (queuedKeys.has(key)) return false;
+    if (recentKeys.has(key) && !likedKeys.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  return rankForExploration(filtered, affinity, exploreRatio);
+}
+
+export function buildFeedbackSummary(feedback) {
+  const completed = safeArray(feedback?.recentCompletedTracks)
+    .map(normalizeTrack)
+    .filter(Boolean)
+    .slice(0, 5);
+  const skipped = safeArray(feedback?.recentSkippedTracks)
+    .map(normalizeTrack)
+    .filter(Boolean)
+    .slice(0, 5);
+
+  if (!completed.length && !skipped.length) return "";
+  const lines = [];
+  if (completed.length) {
+    lines.push(`Completed: ${completed.map((track) => `${track.name} - ${track.artist}`).join(", ")}`);
+  }
+  if (skipped.length) {
+    lines.push(`Skipped: ${skipped.map((track) => `${track.name} - ${track.artist}`).join(", ")}`);
+  }
+  return lines.join("\n");
+}

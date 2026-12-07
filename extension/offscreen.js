@@ -23,7 +23,11 @@ let preloadIndex = -1;
 let preloadStatus = "idle";
 let preloadRequestToken = 0;
 let playRequestToken = 0;
+let playbackFailureCount = 0;
+let playbackFailureIndex = -1;
 let lastProgressBroadcastAt = 0;
+let activePlaybackStartedAt = 0;
+let activePlaybackFeedbackSent = false;
 
 function cloneTrack(track) {
   if (!track || typeof track !== "object") return track;
@@ -40,10 +44,16 @@ function cloneTrack(track) {
   };
 }
 
+function stateTrack(track) {
+  const item = cloneTrack(track);
+  if (item && typeof item === "object") delete item.ttsAudioUrl;
+  return item;
+}
+
 function snapshotState() {
-  const currentTrack = queueIndex >= 0 && queueIndex < queue.length ? cloneTrack(queue[queueIndex]) : null;
+  const currentTrack = queueIndex >= 0 && queueIndex < queue.length ? stateTrack(queue[queueIndex]) : null;
   return {
-    queue: queue.map(cloneTrack),
+    queue: queue.map(stateTrack),
     queueIndex,
     currentTrack,
     playing: speechActive ? !speechPaused : !activeAudio.paused && Boolean(activeAudio.src),
@@ -70,8 +80,109 @@ async function emitState(reason = "state") {
 async function emitError(error, context = "") {
   const message = error?.message ? String(error.message) : String(error || "");
   try {
-    await chrome.runtime.sendMessage({ type: "player.errorBroadcast", error: message, context });
+    const activeTrack = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
+    await chrome.runtime.sendMessage({
+      type: "player.errorBroadcast",
+      error: message,
+      context,
+      audioError: audioErrorDetails(),
+      streamUrl: activeTrack?.streamUrl || "",
+    });
   } catch {}
+}
+
+function audioErrorDetails() {
+  const error = activeAudio.error;
+  if (!error) return "";
+  const codeNames = {
+    1: "MEDIA_ERR_ABORTED",
+    2: "MEDIA_ERR_NETWORK",
+    3: "MEDIA_ERR_DECODE",
+    4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+  };
+  return `${codeNames[error.code] || `MEDIA_ERR_${error.code || "UNKNOWN"}`} (${error.code || "unknown"})`;
+}
+
+async function sendPlaybackFeedback(event) {
+  try {
+    await chrome.runtime.sendMessage({ type: "playbackFeedback", event });
+  } catch (error) {
+    console.warn("[offscreen] playback feedback failed", error);
+  }
+}
+
+function currentMusicTrack() {
+  const track = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
+  return track && !isSpeechItem(track) && track.name && track.artist
+    ? { name: track.name, artist: track.artist }
+    : null;
+}
+
+function markPlaybackStarted() {
+  const track = currentMusicTrack();
+  if (!track) return;
+  activePlaybackStartedAt = Date.now();
+  activePlaybackFeedbackSent = false;
+}
+
+async function recordSkippedPlayback(nextIndex) {
+  if (activePlaybackFeedbackSent || !activePlaybackStartedAt || activeAudio.error) return;
+  const track = currentMusicTrack();
+  if (!track || nextIndex === queueIndex) return;
+  const listenedMs = Math.max(0, Date.now() - activePlaybackStartedAt);
+  if (listenedMs >= 10000) {
+    activePlaybackFeedbackSent = true;
+    return;
+  }
+  await sendPlaybackFeedback({
+    type: "skipped",
+    track,
+    listenedMs,
+    at: Date.now(),
+  });
+  activePlaybackFeedbackSent = true;
+}
+
+async function invalidateTrackPlayback(track) {
+  const name = String(track?.name || "").trim();
+  const artist = String(track?.artist || "").trim();
+  if (!name || !artist) return;
+  try {
+    await chrome.runtime.sendMessage({
+      type: "invalidateCache",
+      track: { name, artist },
+    });
+  } catch {}
+}
+
+async function continueAfterPlaybackFailure(index, error, context) {
+  if (index < 0 || index >= queue.length) return snapshotState();
+  if (playbackFailureIndex === index) return snapshotState();
+  playbackFailureIndex = index;
+  const failedTrack = queue[index];
+  await emitError(error, context);
+  await invalidateTrackPlayback(failedTrack);
+  if (index === queueIndex) {
+    queueIndex = Math.max(-1, index - 1);
+  }
+  if (index < queue.length) queue.splice(index, 1);
+  activePlaybackStartedAt = 0;
+  activePlaybackFeedbackSent = false;
+  resetAudioElement(activeAudio);
+  await emitState("track:removed-unplayable");
+  if (!queue.length) {
+    playbackFailureCount = 0;
+    playbackFailureIndex = -1;
+    return snapshotState();
+  }
+  playbackFailureCount += 1;
+  if (playbackFailureCount >= 5) {
+    playbackFailureCount = 0;
+    playbackFailureIndex = -1;
+    return snapshotState();
+  }
+  playbackFailureIndex = -1;
+  return playAt(Math.min(index, queue.length - 1));
 }
 
 function resetAudioElement(audio) {
@@ -302,6 +413,10 @@ async function prefetchTrackAt(index) {
     if (token !== preloadRequestToken) return;
     preloadIndex = -1;
     preloadStatus = "error";
+    if (track?.streamUrl) {
+      queue[index] = { ...track, streamUrl: "" };
+      await invalidateTrackPlayback(track);
+    }
     resetAudioElement(preloadAudio);
     await emitError(error, "prefetchTrackAt");
     await emitState("preload:error");
@@ -337,7 +452,12 @@ async function activatePreloadedTrack(index) {
   } catch (error) {
     activeAudio = previousAudio;
     preloadAudio = nextAudio;
-    await emitError(error, "activatePreloadedTrack");
+    const staleTrack = queue[index];
+    if (staleTrack?.streamUrl) {
+      queue[index] = { ...staleTrack, streamUrl: "" };
+      await invalidateTrackPlayback(staleTrack);
+    }
+    await emitError(error, "audio.play");
     return false;
   }
 
@@ -373,9 +493,15 @@ async function requestLyricInterlude(tracks) {
 
 async function playAt(index) {
   const token = ++playRequestToken;
-  const track = queue[index];
+  let track = queue[index];
   if (!track) return snapshotState();
+  const hadCachedStreamUrl = Boolean(String(track?.streamUrl || "").trim());
 
+  const previousIndex = queueIndex;
+  if (previousIndex !== index) await recordSkippedPlayback(index);
+  activePlaybackStartedAt = 0;
+  activePlaybackFeedbackSent = false;
+  playbackFailureIndex = -1;
   queueIndex = index;
   userPaused = false;
 
@@ -404,14 +530,13 @@ async function playAt(index) {
     speechPaused = false;
     schedulePreloadForNextTrack();
 
-    // 使用预生成的 TTS 音频 URL，失败时回退到按需生成
+    // 使用预生成的 TTS 音频 URL；失败时不阻塞后面的歌曲。
     let ttsPlayed = false;
     if (track.ttsAudioUrl) {
       ttsPlayed = await playTtsFromUrl(track.ttsAudioUrl, token);
       console.log(`[offscreen] playAt(${index}) playTtsFromUrl returned: ${ttsPlayed}, token=${token}, playRequestToken=${playRequestToken}`);
     }
     if (!ttsPlayed && token === playRequestToken) {
-      if (track.ttsAudioUrl) console.log(`[offscreen] playAt(${index}) playTtsFromUrl failed, falling back to playTtsAudio`);
       ttsPlayed = await playTtsAudio(text, token);
       console.log(`[offscreen] playAt(${index}) playTtsAudio returned: ${ttsPlayed}, token=${token}, playRequestToken=${playRequestToken}`);
     }
@@ -427,16 +552,18 @@ async function playAt(index) {
   }
 
   if (await activatePreloadedTrack(index)) {
+    playbackFailureCount = 0;
+    markPlaybackStarted();
     return snapshotState();
   }
+  track = queue[index];
 
   let resolved;
   try {
     resolved = await resolveTrack(track);
   } catch (error) {
     if (token === playRequestToken) {
-      await emitError(error, "playAt.resolveTrack");
-      await emitState("track:resolve-error");
+      return continueAfterPlaybackFailure(index, error, "resolveTrack");
     }
     return snapshotState();
   }
@@ -444,8 +571,7 @@ async function playAt(index) {
 
   const streamUrl = (resolved?.streamUrl || "").replace(/`/g, "").trim();
   if (!streamUrl) {
-    await emitError(new Error("missing streamUrl"), "playAt.streamUrl");
-    return snapshotState();
+    return continueAfterPlaybackFailure(index, new Error("missing streamUrl"), "resolveTrack");
   }
 
   queue[index] = mergeResolvedTrack(track, resolved);
@@ -470,8 +596,13 @@ async function playAt(index) {
 
   if (!canPlay || token !== playRequestToken) {
     if (token === playRequestToken) {
-      await emitError(new Error("audio source load failed"), "playAt.audio.load");
-      await emitState("track:play-error");
+      if (hadCachedStreamUrl) {
+        queue[index] = { ...queue[index], streamUrl: "" };
+        await invalidateTrackPlayback(track);
+        await emitState("track:retry-resolve");
+        return playAt(index);
+      }
+      return continueAfterPlaybackFailure(index, new Error("audio source load failed"), "audio.load");
     }
     return snapshotState();
   }
@@ -479,11 +610,11 @@ async function playAt(index) {
   try {
     await activeAudio.play();
   } catch (error) {
-    await emitError(error, "playAt.audio.play");
-    await emitState("track:play-error");
-    return snapshotState();
+    return continueAfterPlaybackFailure(index, error, "audio.play");
   }
   if (token !== playRequestToken) return snapshotState();
+  playbackFailureCount = 0;
+  markPlaybackStarted();
   schedulePreloadForNextTrack();
   await emitState("track:play");
   return snapshotState();
@@ -520,6 +651,7 @@ async function commandPlay() {
   userPaused = false;
   try {
     await activeAudio.play();
+    markPlaybackStarted();
   } catch (error) {
     await emitError(error, "commandPlay");
   }
@@ -713,6 +845,13 @@ function bindAudioEvents(audio) {
     const stableToken = playRequestToken;
     const finishedIndex = queueIndex;
     const finished = queue[finishedIndex];
+    const track = finished && !isSpeechItem(finished) && finished.name && finished.artist
+      ? { name: finished.name, artist: finished.artist }
+      : null;
+    if (track && !activePlaybackFeedbackSent) {
+      activePlaybackFeedbackSent = true;
+      await sendPlaybackFeedback({ type: "completed", track, at: Date.now() });
+    }
     if (segmentTarget <= 0) resetLyricSegment();
     if (finished && !isSpeechItem(finished)) {
       const name = String(finished?.name || "").trim();
@@ -746,10 +885,8 @@ function bindAudioEvents(audio) {
   });
   audio.addEventListener("error", async () => {
     if (audio !== activeAudio) return;
-    void emitError(audio.error || new Error("audio error"), "audio");
-    void emitState("audio:error");
-    // Auto-advance to next track on error so radio doesn't stop
-    await playNext();
+    if (!activePlaybackStartedAt) return;
+    await continueAfterPlaybackFailure(queueIndex, audio.error || new Error("audio error"), "audio");
   });
 }
 

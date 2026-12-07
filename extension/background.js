@@ -1,5 +1,14 @@
+import {
+  applyRecommendationFilter,
+  buildFeedbackSummary,
+  buildRecommendationFeedback,
+  recordPlaybackFeedback,
+} from "./recommendation-feedback.js";
+
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
+const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
+const MAX_FEEDBACK_STATE_SIZE = 200;
 
 const ports = new Set();
 const pendingLocationResolvers = new Map();
@@ -35,6 +44,53 @@ async function getPreferences() {
   return {
     interruptAware: preferences?.interruptAware ?? true,
     ...preferences,
+  };
+}
+
+async function getPlaybackFeedbackState() {
+  const stored = await chrome.storage.local.get(PLAYBACK_FEEDBACK_KEY);
+  const state = stored?.[PLAYBACK_FEEDBACK_KEY];
+  return state && typeof state === "object" ? state : { completed: [], skipped: [], recent: [] };
+}
+
+async function savePlaybackFeedbackState(state) {
+  const next = {
+    completed: Array.isArray(state?.completed) ? state.completed.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+    skipped: Array.isArray(state?.skipped) ? state.skipped.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+    recent: Array.isArray(state?.recent) ? state.recent.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+  };
+  await chrome.storage.local.set({ [PLAYBACK_FEEDBACK_KEY]: next });
+  return next;
+}
+
+async function buildRecommendationInputs(votes = {}) {
+  const state = await getPlaybackFeedbackState();
+  const feedback = buildRecommendationFeedback(state, votes);
+  return {
+    ...feedback,
+    feedbackSummary: buildFeedbackSummary({
+      ...feedback,
+      recentCompletedTracks: [
+        ...feedback.recentCompletedTracks,
+        ...feedback.likedTracks,
+      ],
+      recentSkippedTracks: [
+        ...feedback.recentSkippedTracks,
+        ...feedback.dislikedTracks,
+      ],
+    }),
+  };
+}
+
+function recommendationFilterOptions(votes, feedback, extra = {}) {
+  return {
+    votes,
+    recentTracks: feedback.recentTracks,
+    completedTracks: feedback.recentCompletedTracks,
+    skippedTracks: feedback.recentSkippedTracks,
+    likedTracks: feedback.likedTracks,
+    dislikedTracks: feedback.dislikedTracks,
+    ...extra,
   };
 }
 
@@ -217,75 +273,76 @@ async function resolveTrackViaFetch(track) {
   if (!query) return null;
 
   const prefs = await getPreferences();
-  const ncmBase = (prefs.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
+  const configuredBase = (prefs.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
+  const bases = Array.from(new Set([configuredBase, "http://localhost:3000"].filter(Boolean)));
 
-  try {
-    const searchUrl = `${ncmBase}/cloudsearch?keywords=${encodeURIComponent(query)}&limit=10&type=1`;
-    console.log("[background] resolveTrackViaFetch NCM search", { name, artist });
+  for (const ncmBase of bases) {
+    try {
+      const searchUrl = `${ncmBase}/cloudsearch?keywords=${encodeURIComponent(query)}&limit=10&type=1`;
+      console.log("[background] resolveTrackViaFetch NCM search", { name, artist, base: ncmBase });
 
-    const resp = await fetch(searchUrl);
-    if (!resp.ok) {
-      console.warn("[background] NCM search failed", resp.status, { name, artist });
-      return null;
-    }
-
-    const data = await resp.json();
-    const songs = data?.result?.songs;
-    if (!songs?.length) {
-      console.warn("[background] NCM no results", { name, artist });
-      return null;
-    }
-
-    let bestResult = null;
-    let bestScore = -1;
-    let bestSongId = null;
-
-    for (const s of songs) {
-      const candidateName = s.name || "";
-      const candidateArtist = (s.ar || []).map((a) => a.name).join(", ");
-      const candidate = { name: candidateName, artist: candidateArtist };
-      const score = scoreResolvedTrack({ name, artist }, candidate);
-      console.log("[background] resolveTrackViaFetch NCM match", {
-        ncmId: s.id,
-        score,
-        resolvedName: candidateName,
-        resolvedArtist: candidateArtist,
-      });
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestSongId = s.id;
-        bestResult = {
-          provider: "netease",
-          track: candidate,
-          durationMs: s.dt || 0,
-          cover: s.al?.picUrl || "",
-        };
+      const resp = await fetch(searchUrl);
+      if (!resp.ok) {
+        console.warn("[background] NCM search failed", resp.status, { name, artist, base: ncmBase });
+        continue;
       }
 
-      if (score >= 18) break;
-    }
+      const data = await resp.json();
+      const songs = data?.result?.songs;
+      if (!songs?.length) {
+        console.warn("[background] NCM no results", { name, artist, base: ncmBase });
+        continue;
+      }
 
-    if (!bestSongId) return null;
+      const candidates = songs.map((s) => {
+        const candidateName = s.name || "";
+        const candidateArtist = (s.ar || []).map((a) => a.name).join(", ");
+        const candidate = { name: candidateName, artist: candidateArtist };
+        const score = scoreResolvedTrack({ name, artist }, candidate);
+        console.log("[background] resolveTrackViaFetch NCM match", {
+          ncmId: s.id,
+          score,
+          resolvedName: candidateName,
+          resolvedArtist: candidateArtist,
+        });
+        return {
+          song: s,
+          score,
+          fee: Number(s.fee ?? s.privilege?.fee ?? 99),
+          resolved: {
+            provider: "netease",
+            track: candidate,
+            durationMs: s.dt || 0,
+            cover: s.al?.picUrl || "",
+          },
+        };
+      }).sort((a, b) => (b.score - a.score) || (a.fee - b.fee)).slice(0, 6);
 
-    const urlResp = await fetch(`${ncmBase}/song/url?id=${bestSongId}`);
-    if (!urlResp.ok) {
-      console.warn("[background] NCM song url failed", urlResp.status);
-      return null;
+      for (const candidate of candidates) {
+        const urlResp = await fetch(`${ncmBase}/song/url?id=${candidate.song.id}`);
+        if (!urlResp.ok) {
+          console.warn("[background] NCM song url failed", urlResp.status, { ncmId: candidate.song.id });
+          continue;
+        }
+        const urlData = await urlResp.json();
+        const songUrl = urlData?.data?.[0]?.url;
+        if (!songUrl) {
+          console.warn("[background] NCM song url empty (may need login)", { ncmId: candidate.song.id });
+          continue;
+        }
+        const proxyUrl = `${ncmBase}/audio/proxy?url=${encodeURIComponent(songUrl)}`;
+        if (!(await validateStreamUrl(proxyUrl))) {
+          console.warn("[background] NCM proxy audio unavailable", { ncmId: candidate.song.id });
+          continue;
+        }
+        candidate.resolved.streamUrl = proxyUrl;
+        return candidate.resolved;
+      }
+    } catch (error) {
+      console.error("[background] resolveTrackViaFetch error", error, { name, artist, base: ncmBase });
     }
-    const urlData = await urlResp.json();
-    const songUrl = urlData?.data?.[0]?.url;
-    if (!songUrl) {
-      console.warn("[background] NCM song url empty (may need login)", { bestSongId });
-      return null;
-    }
-
-    bestResult.streamUrl = songUrl;
-    return bestResult;
-  } catch (error) {
-    console.error("[background] resolveTrackViaFetch error", error, { name, artist });
-    return null;
   }
+  return null;
 }
 
 function demoStreamUrl(track) {
@@ -296,9 +353,16 @@ async function validateStreamUrl(url) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
-    const resp = await fetch(url, { method: "HEAD", signal: controller.signal });
+    const resp = await fetch(url, {
+      headers: { Range: "bytes=0-31" },
+      signal: controller.signal,
+    });
     clearTimeout(timer);
-    return resp.ok;
+    const contentType = String(resp.headers.get("content-type") || "").toLowerCase();
+    const validType = contentType.includes("audio") || contentType.includes("octet-stream");
+    const validStatus = resp.status === 200 || resp.status === 206;
+    await resp.body?.cancel();
+    return validStatus && validType;
   } catch {
     return false;
   }
@@ -365,79 +429,61 @@ async function warmCacheTracks(tracks) {
   }
 }
 
-// 生成式音乐：向 host 请求 generateMusic（缓存优先 + 缺额生成），
-// 播放列表已带本地 streamUrl，无需再走网易云解析。
-async function runGenerativeMusic(ctx) {
-  const prefs = ctx.prefs || (await getPreferences());
-  const lat = Number.isFinite(ctx.latitude) ? ctx.latitude : null;
-  const lon = Number.isFinite(ctx.longitude) ? ctx.longitude : null;
-  const payload = {
-    type: "generateMusic",
-    mode: "pickOrGenerate",
-    lang: currentLang,
-    text: ctx.text || "",
-    djName: ctx.djName ?? prefs.djName ?? "Claudefm",
-    profileSummary: ctx.profileSummary ?? "",
-    likedTracks: Array.isArray(ctx.likedTracks) ? ctx.likedTracks : [],
-    dislikedTracks: Array.isArray(ctx.dislikedTracks) ? ctx.dislikedTracks : [],
-    count: Number(ctx.count) || 3,
-    maxGenerate: Number(ctx.maxGenerate) != null ? Number(ctx.maxGenerate) : 2,
-    latitude: lat,
-    longitude: lon,
-    weather: ctx.weather || "",
-    mood: ctx.mood || "",
-    preferences: {
-      localAiToolMode: prefs.localAiToolMode || "auto",
-      localAiToolId: prefs.localAiToolId || "",
-      aiProvider: prefs.aiProvider || "local",
-    },
-  };
-
-  // 生成较慢：给 4 分钟上限
-  const resp = await Promise.race([
-    sendNative(payload),
-    new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 240000)),
-  ]);
-
-  const broadcastType = ctx.broadcastType || "chatResult";
-  if (!resp?.ok) {
-    const err = resp?.error === "timeout"
-      ? bgT("音乐生成超时，请稍后再试", "Music generation timed out, please try again later.")
-      : (resp?.error && /api_key|not configured/i.test(String(resp.error))
-        ? bgT("生成式音乐未配置，请在设置中填写 MiniMax API Key（minimax-config.json）", "Generative music not configured. Set your MiniMax API key in minimax-config.json.")
-        : bgT(`音乐生成失败：${resp?.error || "未知错误"}`, `Music generation failed: ${resp?.error || "unknown error"}`));
-    broadcast({ type: broadcastType, result: { say: err, play: [] } });
-    return;
+async function handleGeneratedMusicResponse(resp, ctx = {}) {
+  if (!resp?.ok || !Array.isArray(resp.result?.play) || resp.result.play.length === 0) {
+    return false;
   }
-
+  const prefs = ctx.prefs || (await getPreferences());
+  const votes = ctx.votes && typeof ctx.votes === "object" ? ctx.votes : {};
+  const feedback = ctx.feedback || (await buildRecommendationInputs(votes));
+  const broadcastType = ctx.broadcastType || "chatResult";
   if (resp.profileSummary) {
     await chrome.storage.local.set({ profileSummary: resp.profileSummary });
   }
-  // 生成曲被踩过的极少见（title 唯一），仍走一次过滤保持一致
   try {
-    if (resp.result && Array.isArray(resp.result.play)) {
-      resp.result.play = applyTrackVotesFilter(resp.result.play, ctx.votes || {});
-    }
+    resp.result.play = applyRecommendationFilter(
+      resp.result.play,
+      recommendationFilterOptions(votes, feedback)
+    );
   } catch {}
-
-  broadcast({ type: broadcastType, result: resp.result, toolContext: { toolLabel: "MiniMax Music", mode: "generative" } });
+  if (!Array.isArray(resp.result.play) || resp.result.play.length === 0) {
+    console.warn("[background] generated recommendations filtered out, falling back");
+    return false;
+  }
+  broadcast({
+    type: broadcastType,
+    result: resp.result,
+    toolContext: { toolLabel: "本地生成缓存", mode: "generative-cache" },
+  });
   try {
     await appendDailyConversation(ctx.kind || "chat", ctx.text || "", resp.result);
-  } catch {}
-  try {
     await prependListSection(ctx.kind || "chat", resp.result);
   } catch {}
-
-  // 后台预生成：补充当前氛围下的缓存，让下一首更快命中
   try {
     void sendNative({
-      ...payload,
+      type: "generateMusic",
       mode: "prefill",
+      lang: currentLang,
+      text: ctx.text || "",
+      djName: ctx.djName ?? prefs.djName ?? "Claudefm",
+      profileSummary: ctx.profileSummary ?? "",
+      likedTracks: Array.isArray(ctx.likedTracks) ? ctx.likedTracks : [],
+      dislikedTracks: Array.isArray(ctx.dislikedTracks) ? ctx.dislikedTracks : [],
+      recentTracks: Array.isArray(ctx.recentTracks) ? ctx.recentTracks : [],
+      recentCompletedTracks: Array.isArray(ctx.recentCompletedTracks) ? ctx.recentCompletedTracks : [],
+      recentSkippedTracks: Array.isArray(ctx.recentSkippedTracks) ? ctx.recentSkippedTracks : [],
+      feedbackSummary: String(ctx.feedbackSummary || ""),
       count: 2,
       maxGenerate: 2,
       mood: resp.result?.mood || ctx.mood || "",
+      preferences: {
+        localAiToolMode: prefs.localAiToolMode || "auto",
+        localAiToolId: prefs.localAiToolId || "",
+        aiProvider: prefs.aiProvider || "local",
+      },
     });
   } catch {}
+  return true;
 }
 
 async function onChat(text, options = {}) {
@@ -450,35 +496,68 @@ async function onChat(text, options = {}) {
   const prefs = await getPreferences();
 
   const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
-  const likedTracks = [];
-  const dislikedTracks = [];
-  Object.entries(votes).forEach(([key, v]) => {
-    const vote = Number(v);
-    if (vote !== 1 && vote !== -1) return;
-    const k = String(key || "");
-    const parts = k.split("|");
-    if (parts.length < 2) return;
-    const name = parts[0] ? String(parts[0]).trim() : "";
-    const artist = parts[1] ? String(parts[1]).trim() : "";
-    if (!name || !artist) return;
-    if (vote === 1) likedTracks.push({ name, artist });
-    else dislikedTracks.push({ name, artist });
-  });
+  const feedback = await buildRecommendationInputs(votes);
+  const feedbackTracks = (items) =>
+    (items || []).map((track) => ({
+      name: String(track?.name || "").trim(),
+      artist: String(track?.artist || "").trim(),
+    })).filter((track) => track.name && track.artist).slice(0, 20);
+  const likedTracks = feedback.likedTracks;
+  const dislikedTracks = feedback.dislikedTracks;
 
-  // 生成式音乐模式：走 MiniMax 生成，不再让 host 从网易云推荐
+  // 生成式音乐模式：优先使用本地生成缓存；MiniMax 不可用时回退到网易云推荐
   if ((prefs.musicMode || "netease") === "generative" && !options?.chatOnly) {
-    await runGenerativeMusic({
-      kind: "chat",
-      text,
-      djName: prefs.djName ?? "Claudefm",
-      profileSummary: profileSummary ?? "",
-      likedTracks: likedTracks.slice(0, 20),
-      dislikedTracks: dislikedTracks.slice(0, 20),
-      votes,
-      prefs,
-      broadcastType: "chatResult",
-    });
-    return;
+    try {
+      const genResp = await Promise.race([
+        sendNative({
+          type: "generateMusic",
+          mode: "pickOrGenerate",
+          lang: currentLang,
+          text,
+          djName: prefs.djName ?? "Claudefm",
+          profileSummary: profileSummary ?? "",
+          likedTracks: likedTracks.slice(0, 20),
+          dislikedTracks: dislikedTracks.slice(0, 20),
+          recentTracks: feedbackTracks(feedback.recentTracks),
+          recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+          recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+          feedbackSummary: feedback.feedbackSummary,
+          count: 3,
+          maxGenerate: 2,
+          preferences: {
+            localAiToolMode: prefs.localAiToolMode || "auto",
+            localAiToolId: prefs.localAiToolId || "",
+            aiProvider: prefs.aiProvider || "local",
+          },
+        }),
+        new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 240000)),
+      ]);
+      const generated = genResp?.ok && Array.isArray(genResp.result?.play) && genResp.result.play.length > 0;
+      if (generated) {
+        await handleGeneratedMusicResponse(genResp, {
+          kind: "chat",
+          text,
+          djName: prefs.djName ?? "Claudefm",
+          profileSummary: profileSummary ?? "",
+          likedTracks: likedTracks.slice(0, 20),
+          dislikedTracks: dislikedTracks.slice(0, 20),
+          recentTracks: feedbackTracks(feedback.recentTracks),
+          recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+          recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+          feedbackSummary: feedback.feedbackSummary,
+          votes,
+          prefs,
+          broadcastType: "chatResult",
+        });
+        return;
+      }
+      console.warn(
+        "[background] generated music unavailable, falling back to netease",
+        genResp?.generationError || genResp?.error || ""
+      );
+    } catch (error) {
+      console.warn("[background] generated music request failed, falling back to netease", error);
+    }
   }
 
   const payload = {
@@ -494,6 +573,10 @@ async function onChat(text, options = {}) {
     chatOnly: Boolean(options?.chatOnly),
     likedTracks: likedTracks.slice(0, 20),
     dislikedTracks: dislikedTracks.slice(0, 20),
+    recentTracks: feedbackTracks(feedback.recentTracks),
+    recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+    recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+    feedbackSummary: feedback.feedbackSummary,
     preferences: {
       localAiToolMode: prefs.localAiToolMode || "auto",
       localAiToolId: prefs.localAiToolId || "",
@@ -542,7 +625,10 @@ async function onChat(text, options = {}) {
 
   try {
     if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-      resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+      resp.result.play = applyRecommendationFilter(
+        resp.result.play,
+        recommendationFilterOptions(votes, feedback)
+      );
     }
   } catch {}
 
@@ -715,6 +801,12 @@ async function maybeWelcome(port) {
     const { profileSummary } = await chrome.storage.local.get("profileSummary");
     const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
     const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
+    const feedback = await buildRecommendationInputs(votes);
+    const feedbackTracks = (items) =>
+      (items || []).map((track) => ({
+        name: String(track?.name || "").trim(),
+        artist: String(track?.artist || "").trim(),
+      })).filter((track) => track.name && track.artist).slice(0, 20);
 
     const loc = await requestLocationFromPort(port);
     if (gen !== welcomeGeneration) return;
@@ -722,24 +814,66 @@ async function maybeWelcome(port) {
     const lon = loc?.coords?.longitude;
     const hasCoords = Number.isFinite(lat) && Number.isFinite(lon);
 
-    // 生成式音乐模式：欢迎推荐也走 MiniMax 生成
+    // 生成式音乐模式：先尝试本地生成缓存；MiniMax 不可用时回退网易云
     if ((prefs.musicMode || "netease") === "generative") {
-      await runGenerativeMusic({
-        kind: "welcome",
-        text: "",
-        djName: prefs.djName ?? "Claudefm",
-        profileSummary: profileSummary ?? "",
-        likedTracks: [],
-        dislikedTracks: [],
-        votes,
-        prefs,
-        latitude: hasCoords ? lat : null,
-        longitude: hasCoords ? lon : null,
-        broadcastType: "chatResult",
-      });
-      if (gen !== welcomeGeneration) return;
-      autoRecommendDone = true;
-      return;
+      try {
+        const genResp = await Promise.race([
+          sendNative({
+            type: "generateMusic",
+            mode: "pickOrGenerate",
+            lang: currentLang,
+            text: "",
+            djName: prefs.djName ?? "Claudefm",
+            profileSummary: profileSummary ?? "",
+            likedTracks: feedbackTracks(feedback.likedTracks),
+            dislikedTracks: feedbackTracks(feedback.dislikedTracks),
+            recentTracks: feedbackTracks(feedback.recentTracks),
+            recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+            recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+            feedbackSummary: feedback.feedbackSummary,
+            count: 3,
+            maxGenerate: 2,
+            latitude: hasCoords ? lat : null,
+            longitude: hasCoords ? lon : null,
+            preferences: {
+              localAiToolMode: prefs.localAiToolMode || "auto",
+              localAiToolId: prefs.localAiToolId || "",
+              aiProvider: prefs.aiProvider || "local",
+            },
+          }),
+          new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 240000)),
+        ]);
+        if (gen !== welcomeGeneration) return;
+        const generated = genResp?.ok && Array.isArray(genResp.result?.play) && genResp.result.play.length > 0;
+        if (generated) {
+          await handleGeneratedMusicResponse(genResp, {
+            kind: "welcome",
+            text: "",
+            djName: prefs.djName ?? "Claudefm",
+            profileSummary: profileSummary ?? "",
+            likedTracks: feedbackTracks(feedback.likedTracks),
+            dislikedTracks: feedbackTracks(feedback.dislikedTracks),
+            recentTracks: feedbackTracks(feedback.recentTracks),
+            recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+            recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+            feedbackSummary: feedback.feedbackSummary,
+            votes,
+            prefs,
+            latitude: hasCoords ? lat : null,
+            longitude: hasCoords ? lon : null,
+            broadcastType: "chatResult",
+          });
+          if (gen !== welcomeGeneration) return;
+          autoRecommendDone = true;
+          return;
+        }
+        console.warn(
+          "[background] welcome generated music unavailable, falling back to netease",
+          genResp?.generationError || genResp?.error || ""
+        );
+      } catch (error) {
+        console.warn("[background] welcome generated music failed, falling back to netease", error);
+      }
     }
 
     const payload = {
@@ -751,8 +885,12 @@ async function maybeWelcome(port) {
       templatePath: MEMORY_TEMPLATE_PATH,
       latitude: hasCoords ? lat : null,
       longitude: hasCoords ? lon : null,
-      likedTracks: [],
-      dislikedTracks: [],
+      likedTracks: feedbackTracks(feedback.likedTracks),
+      dislikedTracks: feedbackTracks(feedback.dislikedTracks),
+      recentTracks: feedbackTracks(feedback.recentTracks),
+      recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+      recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+      feedbackSummary: feedback.feedbackSummary,
       preferences: {
         localAiToolMode: prefs.localAiToolMode || "auto",
         localAiToolId: prefs.localAiToolId || "",
@@ -777,7 +915,10 @@ async function maybeWelcome(port) {
       }
       try {
         if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-          resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+          resp.result.play = applyRecommendationFilter(
+            resp.result.play,
+            recommendationFilterOptions(votes, feedback)
+          );
         }
       } catch {}
       broadcast({ type: "chatResult", result: resp.result });
@@ -877,7 +1018,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "player.errorBroadcast") {
-        broadcast({ type: "player.error", error: msg.error || "", context: msg.context || "" });
+        const details = {
+          context: String(msg.context || ""),
+          message: String(msg.error || ""),
+          audioError: String(msg.audioError || ""),
+          streamUrl: String(msg.streamUrl || ""),
+        };
+        console.warn("[background] player error", details);
+        broadcast({
+          type: "player.error",
+          error: details.message,
+          context: details.context,
+          audioError: details.audioError,
+          streamUrl: details.streamUrl,
+        });
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "playbackFeedback") {
+        try {
+          const state = await getPlaybackFeedbackState();
+          const next = recordPlaybackFeedback(state, msg.event || {});
+          await savePlaybackFeedbackState(next);
+        } catch (error) {
+          console.warn("[background] playback feedback save failed", error);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "trackVote" && Number(msg.vote) === -1) {
+        try {
+          const state = await getPlaybackFeedbackState();
+          const next = recordPlaybackFeedback(state, {
+            type: "skipped",
+            track: msg.track || {},
+            listenedMs: 0,
+            at: Date.now(),
+          });
+          await savePlaybackFeedbackState(next);
+        } catch (error) {
+          console.warn("[background] track vote feedback save failed", error);
+        }
         sendResponse({ ok: true });
         return;
       }
@@ -918,6 +1099,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "chat") {
+        autoRecommendDone = true;
+        welcomeGeneration++;
         sendResponse({ ok: true });
         void onChat(msg.text, { forceRecommend: Boolean(msg.forceRecommend), chatOnly: Boolean(msg.chatOnly) }).catch((error) => {
           const message = error?.message ? String(error.message) : String(error);
@@ -935,22 +1118,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const { profileSummary } = await chrome.storage.local.get("profileSummary");
           const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
           const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
-          const likedTracks = [];
-          const dislikedTracks = [];
-          Object.entries(votes).forEach(([key, v]) => {
-            const vote = Number(v);
-            if (vote !== 1 && vote !== -1) return;
-            const k = String(key || "");
-            const parts = k.split("|");
-            if (parts.length < 2) return;
-            const name = parts[0] ? String(parts[0]).trim() : "";
-            const artist = parts[1] ? String(parts[1]).trim() : "";
-            if (!name || !artist) return;
-            if (vote === 1) likedTracks.push({ name, artist });
-            else dislikedTracks.push({ name, artist });
-          });
+          const feedback = await buildRecommendationInputs(votes);
+          const feedbackTracks = (items) =>
+            (items || []).map((track) => ({
+              name: String(track?.name || "").trim(),
+              artist: String(track?.artist || "").trim(),
+            })).filter((track) => track.name && track.artist).slice(0, 20);
+          const { likedTracks, dislikedTracks } = feedback;
 
-          // 生成式音乐模式：走 MiniMax 缓存优先/缺额生成，播放列表自带本地 streamUrl
+          // 生成式音乐模式：先尝试本地生成缓存；MiniMax 不可用时回退网易云
           if ((prefs.musicMode || "netease") === "generative") {
             const genPayload = {
               type: "generateMusic",
@@ -961,6 +1137,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               profileSummary: profileSummary ?? "",
               likedTracks: likedTracks.slice(0, 20),
               dislikedTracks: dislikedTracks.slice(0, 20),
+              recentTracks: feedbackTracks(feedback.recentTracks),
+              recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+              recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+              feedbackSummary: feedback.feedbackSummary,
               count: 3,
               maxGenerate: 2,
               preferences: {
@@ -978,43 +1158,64 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             } catch {
               genResp = { ok: false };
             }
-            if (!genResp?.ok || !Array.isArray(genResp.result?.play) || genResp.result.play.length === 0) {
-              void sendOffscreenCommand("player.nextBatchResult", { result: { play: [] }, ttsAudioUrl: "" });
-              return;
-            }
-            if (genResp.profileSummary) {
-              await chrome.storage.local.set({ profileSummary: genResp.profileSummary });
-            }
-            void prependListSection("nextBatch", genResp.result).catch(() => {});
-            let ttsAudioUrl = "";
-            const genSegue = genResp.result?.segue ? String(genResp.result.segue).trim() : "";
-            if (genSegue) {
+            const generated = genResp?.ok && Array.isArray(genResp.result?.play) && genResp.result.play.length > 0;
+            if (generated) {
+              if (genResp.profileSummary) {
+                await chrome.storage.local.set({ profileSummary: genResp.profileSummary });
+              }
               try {
-                const ttsResp = await sendNativeWithTimeout({ type: "tts", text: genSegue }, 30000);
-                if (ttsResp?.ok && ttsResp.audioUrl) ttsAudioUrl = ttsResp.audioUrl;
+                genResp.result.play = applyRecommendationFilter(
+                  genResp.result.play,
+                  recommendationFilterOptions(votes, feedback, {
+                    queuedTracks: msg.recentTracks || [],
+                  })
+                );
               } catch {}
+              if (!Array.isArray(genResp.result.play) || genResp.result.play.length === 0) {
+                console.warn("[background] generated nextBatch filtered out, falling back to netease");
+              } else {
+                void prependListSection("nextBatch", genResp.result).catch(() => {});
+                let ttsAudioUrl = "";
+                const genSegue = genResp.result?.segue ? String(genResp.result.segue).trim() : "";
+                if (genSegue) {
+                  try {
+                    const ttsResp = await sendNativeWithTimeout({ type: "tts", text: genSegue }, 30000);
+                    if (ttsResp?.ok && ttsResp.audioUrl) ttsAudioUrl = ttsResp.audioUrl;
+                  } catch {}
+                }
+                void sendOffscreenCommand("player.nextBatchResult", {
+                  result: genResp.result,
+                  ttsAudioUrl,
+                });
+                broadcast({ type: "chatNotify", result: genResp.result });
+                try {
+                  void sendNative({
+                    ...genPayload,
+                    mode: "prefill",
+                    count: 2,
+                    maxGenerate: 2,
+                    mood: genResp.result?.mood || "",
+                  });
+                } catch {}
+                return;
+              }
             }
-            void sendOffscreenCommand("player.nextBatchResult", {
-              result: genResp.result,
-              ttsAudioUrl,
-            });
-            broadcast({ type: "chatNotify", result: genResp.result });
-            try {
-              void sendNative({
-                ...genPayload,
-                mode: "prefill",
-                count: 2,
-                maxGenerate: 2,
-                mood: genResp.result?.mood || "",
-              });
-            } catch {}
-            return;
+            console.warn(
+              "[background] nextBatch generated music unavailable, falling back to netease",
+              genResp?.generationError || genResp?.error || ""
+            );
           }
 
           const payload = {
             type: "nextBatch",
             lang: currentLang,
-            recentTracks: msg.recentTracks || [],
+            recentTracks: Array.from(new Map([
+              ...(feedbackTracks(feedback.recentTracks) || []),
+              ...(msg.recentTracks || []),
+            ].map((track) => [`${track?.name || ""}|${track?.artist || ""}`, track])).values()),
+            recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+            recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+            feedbackSummary: feedback.feedbackSummary,
             djName: prefs.djName ?? "Claudefm",
             provider: "netease",
             profileSummary: profileSummary ?? "",
@@ -1051,7 +1252,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           }
           try {
             if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-              resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+              const queuedTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
+              resp.result.play = applyRecommendationFilter(
+                resp.result.play,
+                recommendationFilterOptions(votes, feedback, { queuedTracks })
+              );
             }
           } catch {}
 
@@ -1104,7 +1309,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "cleanupExpiredCache") {
-        const res = await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 3000);
+        const res = await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 60000);
         sendResponse(res || { ok: false, error: "no response" });
         return;
       }
@@ -1287,4 +1492,18 @@ chrome.tabs.onRemoved.addListener(async () => {
 
 chrome.tabs.onActivated.addListener(async () => {
   await updateExternalAudioState();
+});
+
+async function cleanupExpiredCacheInBackground() {
+  try {
+    await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 60000);
+  } catch {}
+}
+
+chrome.runtime.onStartup.addListener(() => {
+  void cleanupExpiredCacheInBackground();
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  void cleanupExpiredCacheInBackground();
 });

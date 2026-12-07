@@ -361,7 +361,10 @@ function buildSegueItem(text, ttsAudioUrl) {
 
 async function requestTtsAudioUrl(text) {
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "tts", text: String(text || "").trim() });
+    const resp = await Promise.race([
+      chrome.runtime.sendMessage({ type: "tts", text: String(text || "").trim() }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 25000)),
+    ]);
     console.log("[ClaudeFM] requestTtsAudioUrl response:", JSON.stringify({ ok: resp?.ok, provider: resp?.provider, error: resp?.error, hasUrl: !!resp?.audioUrl }));
     if (resp?.ok && resp.audioUrl) return resp.audioUrl;
   } catch (e) {
@@ -915,6 +918,13 @@ function renderQueue() {
         if (next === 0) delete trackVotes[key];
         else trackVotes[key] = -1;
         await saveTrackVotes();
+        if (next === -1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: -1,
+            track: { name: t.name, artist: t.artist },
+          });
+        }
         renderQueue();
       });
 
@@ -1506,6 +1516,13 @@ function renderHistoryList() {
           if (next === 0) delete trackVotes[key];
           else trackVotes[key] = -1;
           await saveTrackVotes();
+        if (next === -1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: -1,
+            track: { name: t?.name, artist: t?.artist },
+          });
+        }
           renderHistoryList();
           renderQueue();
         });
@@ -1939,9 +1956,23 @@ port.onMessage.addListener(async (msg) => {
     return;
   }
   if (msg.type === "player.error") {
-    const message = msg.error ? String(msg.error) : __t("未知错误");
-    if (msg.context) setHint(`${msg.context}: ${message}`);
-    else setHint(__t("播放异常：{0}", {0: message}));
+    const context = String(msg.context || "");
+    const raw = msg.error ? String(msg.error) : __t("未知错误");
+    let message = __t("播放异常：{0}", {0: raw});
+    if (context === "resolveTrack") {
+      message = raw.includes("NCM")
+        ? __t("音乐搜索服务不可用，请先启动 NCM API")
+        : __t("歌曲播放地址不可用，请稍后重试");
+    } else if (context === "audio.load" || context === "audio") {
+      message = raw.includes("MEDIA_ERR_NETWORK")
+        ? __t("音频网络加载失败，请检查网络或播放地址")
+        : __t("音频加载失败，已尝试切换下一首");
+    } else if (context === "audio.play") {
+      message = __t("音频播放失败，请检查浏览器音频权限或网络");
+    } else if (context) {
+      message = `${context}: ${raw}`;
+    }
+    setHint(message);
     return;
   }
   if (msg.type === "docToPodcastProgress") {

@@ -128,6 +128,8 @@ const ZH = {
   "host.djDislikedConstraint.en": "Hard constraint: never recommend songs from dislikedTracks, or songs by the same artist / similar style.",
   "host.djLikedPreference": "偏好：likedTracks（赞过）里的歌曲及其同风格/同艺人可提高推荐权重（更容易出现）。",
   "host.djLikedPreference.en": "Preference: songs from likedTracks and same-genre/same-artist songs should have higher recommendation weight.",
+  "host.djPlaybackLearning": "播放反馈：参考【完整播放过的歌曲】为同艺人/同风格加权；同一艺人有多首歌被很快跳过时，降低或避开该艺人。整体保持约 70% 贴合历史偏好、30% 适度探索新歌。",
+  "host.djPlaybackLearning.en": "Playback feedback: upweight artists/styles from Completed Tracks. When several songs by the same artist were skipped quickly, downweight or avoid that artist. Keep roughly 70% familiar/preference-fitting picks and 30% light exploration.",
   "host.djOutputFormat": "每首歌只输出 name/artist；album/query/provider 可选。",
   "host.djOutputFormat.en": "For each song, only output name and artist. album/query/provider are optional.",
   "host.djMemoryHint": "memory 用于写回画像偏好，尽量输出 1-3 条可执行的偏好更新。",
