@@ -67,7 +67,13 @@ function suggestionTrack(suggestion) {
   const artist = String(suggestion.artist || "").trim();
   const album = String(suggestion.album || "").trim();
   if (!name && !artist) return null;
-  return { name, artist, album, role: suggestion.role };
+  return {
+    name,
+    artist,
+    album,
+    role: suggestion.role,
+    reason: suggestion.reason,
+  };
 }
 
 function searchKeywords(track) {
@@ -97,6 +103,7 @@ function failure(classification, track, message) {
 function buildVerifiedCandidate(entry, proxied, songId, track) {
   const { name, artist, album } = entry.candidate;
   const role = track.role ? String(track.role) : "";
+  const reason = track.reason ? String(track.reason) : "";
   return {
     provider: "netease",
     name,
@@ -109,6 +116,7 @@ function buildVerifiedCandidate(entry, proxied, songId, track) {
     cover: entry.song?.al?.picUrl || "",
     durationMs: Number(entry.song?.dt) || 0,
     ...(role ? { role } : {}),
+    ...(reason ? { reason } : {}),
   };
 }
 

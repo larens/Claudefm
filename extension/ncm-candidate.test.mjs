@@ -142,7 +142,14 @@ test("accepts a valid 206 audio proxy as a playable candidate", async () => {
   };
 
   const { verified, failures } = await verifyNcmCandidates(
-    [{ name: "Song", artist: "Artist" }],
+    [
+      {
+        name: "Song",
+        artist: "Artist",
+        role: "similar",
+        reason: "matches the current mood",
+      },
+    ],
     { ncmApiBase: BASE, fetchImpl }
   );
 
@@ -154,6 +161,8 @@ test("accepts a valid 206 audio proxy as a playable candidate", async () => {
   assert.equal(verified[0].ncmId, 12345);
   assert.ok(verified[0].streamUrl.startsWith(`${BASE}/audio/proxy?url=`));
   assert.ok(verified[0].similarity > 0);
+  assert.equal(verified[0].role, "similar");
+  assert.equal(verified[0].reason, "matches the current mood");
 });
 
 test("discards a model suggestion without an NCM match instead of queueing it", async () => {
