@@ -2,6 +2,16 @@ const MAX_FEEDBACK_ITEMS = 100;
 const MAX_RECENT_ITEMS = 100;
 const ARTIST_BLOCK_SCORE = -2;
 const DEFAULT_EXPLORE_RATIO = 0.3;
+const GENERATIVE_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function effectiveMusicMode({ configuredMode, lastGenerativeFailureAt } = {}) {
+  const mode = String(configuredMode || "netease");
+  if (mode !== "generative") return "netease";
+  const failedAt = Number(lastGenerativeFailureAt);
+  if (!Number.isFinite(failedAt) || failedAt <= 0) return "generative";
+  if (Date.now() - failedAt < GENERATIVE_RECOVERY_WINDOW_MS) return "netease";
+  return "generative";
+}
 
 function normalizeTrack(track) {
   if (!track || typeof track !== "object") return null;

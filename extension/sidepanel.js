@@ -1929,6 +1929,10 @@ port.onMessage.addListener(async (msg) => {
     }
     return;
   }
+  if (msg.type === "musicModeRecovery") {
+    setHint(__t("生成式音乐暂时不可用，已临时切换为网易云推荐"));
+    return;
+  }
   if (msg.type === "chatResult") {
     clearPendingAssistant();
     await handleAssistantResult(msg.result);

@@ -2,6 +2,7 @@ import {
   applyRecommendationFilter,
   buildFeedbackSummary,
   buildRecommendationFeedback,
+  effectiveMusicMode,
   recordPlaybackFeedback,
 } from "./recommendation-feedback.js";
 import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
@@ -10,6 +11,7 @@ const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
 const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
 const PLAYBACK_DIAGNOSTICS_KEY = "playbackDiagnosticsV1";
+const MUSIC_MODE_RECOVERY_KEY = "musicModeRecoveryV1";
 const MAX_FEEDBACK_STATE_SIZE = 200;
 const MAX_PLAYBACK_DIAGNOSTICS = 100;
 
@@ -76,6 +78,75 @@ async function savePlaybackDiagnosticsState(state) {
   const next = Array.isArray(state) ? state.slice(-MAX_PLAYBACK_DIAGNOSTICS) : [];
   await chrome.storage.local.set({ [PLAYBACK_DIAGNOSTICS_KEY]: next });
   return next;
+}
+
+async function getMusicModeRecovery() {
+  const stored = await chrome.storage.local.get(MUSIC_MODE_RECOVERY_KEY);
+  const recovery = stored?.[MUSIC_MODE_RECOVERY_KEY];
+  return recovery && typeof recovery === "object" ? recovery : null;
+}
+
+async function saveMusicModeRecovery(recovery) {
+  const lastFailureAt = Number(recovery?.lastFailureAt);
+  if (!Number.isFinite(lastFailureAt)) return null;
+  const next = {
+    lastFailureAt,
+    reason: String(recovery?.reason || "").slice(0, 200),
+    fallbackMode: recovery?.fallbackMode === "generative" ? "generative" : "netease",
+  };
+  await chrome.storage.local.set({ [MUSIC_MODE_RECOVERY_KEY]: next });
+  return next;
+}
+
+function generativeFailureReason(message) {
+  const text = String(message || "");
+  if (/\bhttp 410\b/i.test(text)) return "HTTP 410";
+  if (/\bstatus(?:_code)? 2153\b/i.test(text)) return "status_code 2153";
+  return "";
+}
+
+function generativeFailureReasonFromResponse(genResp) {
+  return generativeFailureReason(
+    genResp?.generationError ||
+      genResp?.result?.generationError ||
+      genResp?.error ||
+      ""
+  );
+}
+
+async function recordGenerativeFailure(genResp) {
+  const reason = generativeFailureReasonFromResponse(genResp);
+  if (!reason) return null;
+  const recovery = await saveMusicModeRecovery({
+    lastFailureAt: Date.now(),
+    reason,
+    fallbackMode: "netease",
+  });
+  notifyMusicModeRecovery(recovery);
+  return recovery;
+}
+
+async function resolveMusicMode(prefs) {
+  const recovery = await getMusicModeRecovery();
+  const configuredMode = prefs?.musicMode || "netease";
+  const mode = effectiveMusicMode({
+    configuredMode,
+    lastGenerativeFailureAt: recovery?.lastFailureAt,
+  });
+  return {
+    mode,
+    recoveryActive: configuredMode === "generative" && mode === "netease",
+    recovery,
+  };
+}
+
+function notifyMusicModeRecovery(recovery) {
+  broadcast({
+    type: "musicModeRecovery",
+    fallbackMode: "netease",
+    reason: String(recovery?.reason || ""),
+    lastFailureAt: Number(recovery?.lastFailureAt) || 0,
+  });
 }
 
 async function buildRecommendationInputs(votes = {}) {
@@ -520,8 +591,11 @@ async function onChat(text, options = {}) {
   const likedTracks = feedback.likedTracks;
   const dislikedTracks = feedback.dislikedTracks;
 
+  const { mode: musicMode, recoveryActive } = await resolveMusicMode(prefs);
+  if (recoveryActive && !options?.chatOnly) notifyMusicModeRecovery();
+
   // 生成式音乐模式：优先使用本地生成缓存；MiniMax 不可用时回退到网易云推荐
-  if ((prefs.musicMode || "netease") === "generative" && !options?.chatOnly) {
+  if (musicMode === "generative" && !options?.chatOnly) {
     try {
       const genResp = await Promise.race([
         sendNative({
@@ -566,6 +640,7 @@ async function onChat(text, options = {}) {
         });
         return;
       }
+      await recordGenerativeFailure(genResp);
       console.warn(
         "[background] generated music unavailable, falling back to netease",
         genResp?.generationError || genResp?.error || ""
@@ -823,6 +898,9 @@ async function maybeWelcome(port) {
         artist: String(track?.artist || "").trim(),
       })).filter((track) => track.name && track.artist).slice(0, 20);
 
+    const { mode: musicMode, recoveryActive } = await resolveMusicMode(prefs);
+    if (recoveryActive) notifyMusicModeRecovery();
+
     const loc = await requestLocationFromPort(port);
     if (gen !== welcomeGeneration) return;
     const lat = loc?.coords?.latitude;
@@ -830,7 +908,7 @@ async function maybeWelcome(port) {
     const hasCoords = Number.isFinite(lat) && Number.isFinite(lon);
 
     // 生成式音乐模式：先尝试本地生成缓存；MiniMax 不可用时回退网易云
-    if ((prefs.musicMode || "netease") === "generative") {
+    if (musicMode === "generative") {
       try {
         const genResp = await Promise.race([
           sendNative({
@@ -882,6 +960,7 @@ async function maybeWelcome(port) {
           autoRecommendDone = true;
           return;
         }
+        await recordGenerativeFailure(genResp);
         console.warn(
           "[background] welcome generated music unavailable, falling back to netease",
           genResp?.generationError || genResp?.error || ""
@@ -1157,8 +1236,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             })).filter((track) => track.name && track.artist).slice(0, 20);
           const { likedTracks, dislikedTracks } = feedback;
 
+          const { mode: musicMode, recoveryActive } = await resolveMusicMode(prefs);
+          if (recoveryActive) notifyMusicModeRecovery();
+
           // 生成式音乐模式：先尝试本地生成缓存；MiniMax 不可用时回退网易云
-          if ((prefs.musicMode || "netease") === "generative") {
+          if (musicMode === "generative") {
             const genPayload = {
               type: "generateMusic",
               mode: "pickOrGenerate",
@@ -1230,6 +1312,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 } catch {}
                 return;
               }
+            }
+            if (!generated) {
+              await recordGenerativeFailure(genResp);
             }
             console.warn(
               "[background] nextBatch generated music unavailable, falling back to netease",
