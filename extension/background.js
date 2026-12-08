@@ -6,12 +6,15 @@ import {
   recordPlaybackFeedback,
 } from "./recommendation-feedback.js";
 import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
+import { buildMusicProfile } from "./music-profile.js";
 
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
 const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
 const PLAYBACK_DIAGNOSTICS_KEY = "playbackDiagnosticsV1";
 const MUSIC_MODE_RECOVERY_KEY = "musicModeRecoveryV1";
+const MUSIC_PROFILE_KEY = "musicProfileV2";
+const MUSIC_PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEEDBACK_STATE_SIZE = 200;
 const MAX_PLAYBACK_DIAGNOSTICS = 100;
 
@@ -23,6 +26,7 @@ let welcomeInFlight = false;
 let autoRecommendDone = false;
 let welcomeGeneration = 0;
 let currentLang = "zh";
+let musicProfileCache = null;
 
 function bgT(zh, en) {
   return currentLang === "en" ? en : zh;
@@ -96,6 +100,70 @@ async function saveMusicModeRecovery(recovery) {
   };
   await chrome.storage.local.set({ [MUSIC_MODE_RECOVERY_KEY]: next });
   return next;
+}
+
+function sceneForHour(hour = new Date().getHours()) {
+  if (hour >= 5 && hour < 9) return "morning";
+  if (hour >= 9 && hour < 11) return "work";
+  if (hour >= 11 && hour < 13) return "relax";
+  if (hour >= 13 && hour < 18) return "work";
+  if (hour >= 18 && hour < 20) return "commute";
+  if (hour >= 20 && hour < 23) return "relax";
+  return "night";
+}
+
+function hashProfileInputs(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index++) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String(hash >>> 0);
+}
+
+async function getMusicProfile({ votes = {}, feedbackState = {}, profileSummary = "", scene = "relax" } = {}) {
+  const memoryResp = await readMemoryFile();
+  const listResp = await readListFile();
+  const memoryContent = memoryResp?.ok ? String(memoryResp.content || "") : "";
+  const listContent = listResp?.ok ? String(listResp.content || "") : "";
+
+  const canonical = JSON.stringify({
+    memoryContent,
+    listContent,
+    votes,
+    feedbackState,
+    profileSummary: String(profileSummary || ""),
+    scene,
+  });
+  const hash = hashProfileInputs(canonical);
+
+  if (
+    musicProfileCache &&
+    musicProfileCache.hash === hash &&
+    musicProfileCache.profile &&
+    Date.now() - musicProfileCache.profile.updatedAt < MUSIC_PROFILE_TTL_MS
+  ) {
+    return musicProfileCache.profile;
+  }
+
+  const stored = await chrome.storage.local.get(MUSIC_PROFILE_KEY);
+  const cached = stored?.[MUSIC_PROFILE_KEY];
+  const profile = buildMusicProfile({
+    votes,
+    feedback: {
+      completedTracks: Array.isArray(feedbackState.completed) ? feedbackState.completed : [],
+      skippedTracks: Array.isArray(feedbackState.skipped) ? feedbackState.skipped : [],
+      recentTracks: Array.isArray(feedbackState.recent) ? feedbackState.recent : [],
+    },
+    memoryContent,
+    listContent,
+    profileSummary,
+    scene,
+    previous: cached && cached.version === 2 ? cached : undefined,
+  });
+  await chrome.storage.local.set({ [MUSIC_PROFILE_KEY]: profile });
+  musicProfileCache = { hash, profile };
+  return profile;
 }
 
 function generativeFailureReason(message) {
@@ -553,6 +621,7 @@ async function handleGeneratedMusicResponse(resp, ctx = {}) {
       text: ctx.text || "",
       djName: ctx.djName ?? prefs.djName ?? "Claudefm",
       profileSummary: ctx.profileSummary ?? "",
+      musicProfileV2: ctx.musicProfileV2 ?? null,
       likedTracks: Array.isArray(ctx.likedTracks) ? ctx.likedTracks : [],
       dislikedTracks: Array.isArray(ctx.dislikedTracks) ? ctx.dislikedTracks : [],
       recentTracks: Array.isArray(ctx.recentTracks) ? ctx.recentTracks : [],
@@ -583,6 +652,13 @@ async function onChat(text, options = {}) {
 
   const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
   const feedback = await buildRecommendationInputs(votes);
+  const feedbackState = await getPlaybackFeedbackState();
+  const musicProfileV2 = await getMusicProfile({
+    votes,
+    feedbackState,
+    profileSummary: profileSummary ?? "",
+    scene: sceneForHour(),
+  });
   const feedbackTracks = (items) =>
     (items || []).map((track) => ({
       name: String(track?.name || "").trim(),
@@ -605,6 +681,7 @@ async function onChat(text, options = {}) {
           text,
           djName: prefs.djName ?? "Claudefm",
           profileSummary: profileSummary ?? "",
+          musicProfileV2,
           likedTracks: likedTracks.slice(0, 20),
           dislikedTracks: dislikedTracks.slice(0, 20),
           recentTracks: feedbackTracks(feedback.recentTracks),
@@ -628,6 +705,7 @@ async function onChat(text, options = {}) {
           text,
           djName: prefs.djName ?? "Claudefm",
           profileSummary: profileSummary ?? "",
+          musicProfileV2,
           likedTracks: likedTracks.slice(0, 20),
           dislikedTracks: dislikedTracks.slice(0, 20),
           recentTracks: feedbackTracks(feedback.recentTracks),
@@ -657,6 +735,7 @@ async function onChat(text, options = {}) {
     djName: prefs.djName ?? "Claudefm",
     provider: "netease",
     profileSummary: profileSummary ?? "",
+    musicProfileV2,
     turnCountSinceLastProfileRefresh: nextTurnCount % 3,
     forceProfileRefresh: nextTurnCount % 3 === 0,
     forceRecommend: Boolean(options?.forceRecommend),
@@ -892,6 +971,13 @@ async function maybeWelcome(port) {
     const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
     const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
     const feedback = await buildRecommendationInputs(votes);
+    const feedbackState = await getPlaybackFeedbackState();
+    const musicProfileV2 = await getMusicProfile({
+      votes,
+      feedbackState,
+      profileSummary: profileSummary ?? "",
+      scene: sceneForHour(),
+    });
     const feedbackTracks = (items) =>
       (items || []).map((track) => ({
         name: String(track?.name || "").trim(),
@@ -918,6 +1004,7 @@ async function maybeWelcome(port) {
             text: "",
             djName: prefs.djName ?? "Claudefm",
             profileSummary: profileSummary ?? "",
+            musicProfileV2,
             likedTracks: feedbackTracks(feedback.likedTracks),
             dislikedTracks: feedbackTracks(feedback.dislikedTracks),
             recentTracks: feedbackTracks(feedback.recentTracks),
@@ -944,6 +1031,7 @@ async function maybeWelcome(port) {
             text: "",
             djName: prefs.djName ?? "Claudefm",
             profileSummary: profileSummary ?? "",
+            musicProfileV2,
             likedTracks: feedbackTracks(feedback.likedTracks),
             dislikedTracks: feedbackTracks(feedback.dislikedTracks),
             recentTracks: feedbackTracks(feedback.recentTracks),
@@ -976,6 +1064,7 @@ async function maybeWelcome(port) {
       djName: prefs.djName ?? "Claudefm",
       provider: "netease",
       profileSummary: profileSummary ?? "",
+      musicProfileV2,
       templatePath: MEMORY_TEMPLATE_PATH,
       latitude: hasCoords ? lat : null,
       longitude: hasCoords ? lon : null,
@@ -1229,6 +1318,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
           const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
           const feedback = await buildRecommendationInputs(votes);
+          const feedbackState = await getPlaybackFeedbackState();
+          const musicProfileV2 = await getMusicProfile({
+            votes,
+            feedbackState,
+            profileSummary: profileSummary ?? "",
+            scene: sceneForHour(),
+          });
           const feedbackTracks = (items) =>
             (items || []).map((track) => ({
               name: String(track?.name || "").trim(),
@@ -1248,6 +1344,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               text: "",
               djName: prefs.djName ?? "Claudefm",
               profileSummary: profileSummary ?? "",
+              musicProfileV2,
               likedTracks: likedTracks.slice(0, 20),
               dislikedTracks: dislikedTracks.slice(0, 20),
               recentTracks: feedbackTracks(feedback.recentTracks),
@@ -1335,6 +1432,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             djName: prefs.djName ?? "Claudefm",
             provider: "netease",
             profileSummary: profileSummary ?? "",
+            musicProfileV2,
             likedTracks: likedTracks.slice(0, 20),
             dislikedTracks: dislikedTracks.slice(0, 20),
             preferences: {
