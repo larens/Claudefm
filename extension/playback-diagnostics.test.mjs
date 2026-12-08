@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   classifyPlaybackFailure,
   normalizeDiagnostic,
+  redactPlayerErrorPayload,
   redactStreamUrl,
   summarizeDiagnostic,
 } from "./playback-diagnostics.js";
@@ -76,6 +77,22 @@ test("redactStreamUrl keeps query-free URLs intact", () => {
   assert.equal(redactStreamUrl(""), "");
   assert.equal(redactStreamUrl("https://example.com/audio.mp3"), "https://example.com/audio.mp3");
   assert.equal(redactStreamUrl("http://localhost:3000/audio/proxy"), "http://localhost:3000/audio/proxy");
+});
+
+test("routed player.error payloads never leak url= or query parameters", () => {
+  const routed = redactPlayerErrorPayload({
+    context: "prefetchTrackAt",
+    error: "Failed to load",
+    audioError: "MEDIA_ERR_SRC_NOT_SUPPORTED (4)",
+    streamUrl: "http://localhost:3000/audio/proxy?url=https%3A%2F%2Fmusic.163.com%2Fsong.mp3%3Ftoken%3Dsecret&x=1",
+  });
+  assert.equal(routed.error, "Failed to load");
+  assert.equal(routed.context, "prefetchTrackAt");
+  assert.equal(routed.audioError, "MEDIA_ERR_SRC_NOT_SUPPORTED (4)");
+  assert.equal(routed.streamUrl, "http://localhost:3000/audio/proxy");
+  assert.ok(!routed.streamUrl.includes("url="));
+  assert.ok(!routed.streamUrl.includes("?"));
+  assert.ok(!routed.streamUrl.includes("token"));
 });
 
 test("summarizeDiagnostic reports classification and track without leaking the URL", () => {

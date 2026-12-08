@@ -46,6 +46,16 @@ export function redactStreamUrl(url) {
   }
 }
 
+export function redactPlayerErrorPayload(payload = {}) {
+  const source = payload && typeof payload === "object" ? payload : {};
+  return {
+    context: String(source.context || ""),
+    error: String(source.error || ""),
+    audioError: String(source.audioError || ""),
+    streamUrl: redactStreamUrl(source.streamUrl),
+  };
+}
+
 function isRemoteHttp(url) {
   const value = String(url || "").trim();
   if (!/^http:/i.test(value)) return false;

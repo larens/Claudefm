@@ -1,4 +1,4 @@
-import { classifyPlaybackFailure } from "./playback-diagnostics.js";
+import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
 
 const PLAYER_STATE_CACHE_KEY = "playerStateCacheV1";
 
@@ -84,12 +84,15 @@ async function emitError(error, context = "") {
   const message = error?.message ? String(error.message) : String(error || "");
   try {
     const activeTrack = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
-    await chrome.runtime.sendMessage({
-      type: "player.errorBroadcast",
+    const payload = redactPlayerErrorPayload({
       error: message,
       context,
       audioError: audioErrorDetails(),
       streamUrl: activeTrack?.streamUrl || "",
+    });
+    await chrome.runtime.sendMessage({
+      type: "player.errorBroadcast",
+      ...payload,
     });
   } catch {}
 }

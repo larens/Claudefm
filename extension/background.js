@@ -4,7 +4,7 @@ import {
   buildRecommendationFeedback,
   recordPlaybackFeedback,
 } from "./recommendation-feedback.js";
-import { classifyPlaybackFailure } from "./playback-diagnostics.js";
+import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
 
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
@@ -1033,16 +1033,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "player.errorBroadcast") {
-        const details = {
-          context: String(msg.context || ""),
-          message: String(msg.error || ""),
-          audioError: String(msg.audioError || ""),
-          streamUrl: String(msg.streamUrl || ""),
-        };
+        const details = redactPlayerErrorPayload(msg);
         console.warn("[background] player error", details);
         broadcast({
           type: "player.error",
-          error: details.message,
+          error: details.error,
           context: details.context,
           audioError: details.audioError,
           streamUrl: details.streamUrl,
