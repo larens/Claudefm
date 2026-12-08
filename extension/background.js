@@ -7,6 +7,7 @@ import {
 } from "./recommendation-feedback.js";
 import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
 import { buildMusicProfile } from "./music-profile.js";
+import { verifyNcmCandidates } from "./ncm-candidate.js";
 
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
@@ -17,6 +18,7 @@ const MUSIC_PROFILE_KEY = "musicProfileV2";
 const MUSIC_PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEEDBACK_STATE_SIZE = 200;
 const MAX_PLAYBACK_DIAGNOSTICS = 100;
+const NCM_CANDIDATE_CLASSIFICATIONS = new Set(["no-track", "no-url", "url-http"]);
 
 const ports = new Set();
 const pendingLocationResolvers = new Map();
@@ -583,6 +585,79 @@ async function warmCacheTracks(tracks) {
   }
 }
 
+async function verifyAndFilterNcmPlay(suggestions, { prefs, votes, feedback, filterExtra, retry } = {}) {
+  const ncmApiBase = (prefs?.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
+  let { verified, failures } = await verifyNcmCandidates(suggestions, { ncmApiBase });
+  if (verified.length === 0 && typeof retry === "function") {
+    const retried = await retry();
+    if (Array.isArray(retried) && retried.length) {
+      const second = await verifyNcmCandidates(retried, { ncmApiBase });
+      verified = second.verified;
+      failures = [...failures, ...second.failures];
+    }
+  }
+  if (verified.length === 0) {
+    await recordNcmCandidateDiagnostics(failures);
+    return [];
+  }
+  void cacheVerifiedNcmCandidates(verified);
+  try {
+    return applyRecommendationFilter(verified, recommendationFilterOptions(votes, feedback, filterExtra));
+  } catch {
+    return verified;
+  }
+}
+
+async function recordNcmCandidateDiagnostics(failures) {
+  const list = Array.isArray(failures) ? failures : [];
+  if (!list.length) return;
+  const events = list.map((item) => ({
+    context: "resolve",
+    message: String(item?.message || "").slice(0, 500),
+    audioError: "",
+    streamUrl: "",
+    track: item?.track && typeof item.track === "object"
+      ? { name: String(item.track.name || "").slice(0, 120), artist: String(item.track.artist || "").slice(0, 120) }
+      : { name: "", artist: "" },
+    stage: "resolve",
+    startedAt: 0,
+    resolvedAt: 0,
+    loadedAt: 0,
+    playedAt: 0,
+    preloadStatus: "",
+    cacheHit: false,
+    retryCount: 0,
+    at: Date.now(),
+    classification: NCM_CANDIDATE_CLASSIFICATIONS.has(item?.classification)
+      ? item.classification
+      : "no-track",
+  }));
+  try {
+    const state = await getPlaybackDiagnosticsState();
+    await savePlaybackDiagnosticsState([...state, ...events]);
+  } catch {}
+  const first = events[0];
+  broadcast({
+    type: "player.error",
+    error: first.message,
+    context: first.context,
+    audioError: "",
+    streamUrl: "",
+    classification: first.classification,
+    canRetry: true,
+    publicMessage: bgT("暂时找不到可播放的歌曲，请稍后再试。", "Couldn't find a playable track right now. Please try again later."),
+  });
+}
+
+function cacheVerifiedNcmCandidates(verified) {
+  const list = Array.isArray(verified) ? verified : [];
+  for (const candidate of list) {
+    const query = normalizeTrackQuery(candidate?.track || candidate);
+    if (!query?.name || !query?.artist || !candidate?.streamUrl) continue;
+    void sendNativeWithTimeout({ type: "cacheTrack", track: query, resolved: candidate }, 1200);
+  }
+}
+
 async function handleGeneratedMusicResponse(resp, ctx = {}) {
   if (!resp?.ok || !Array.isArray(resp.result?.play) || resp.result.play.length === 0) {
     return false;
@@ -794,10 +869,18 @@ async function onChat(text, options = {}) {
 
   try {
     if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-      resp.result.play = applyRecommendationFilter(
-        resp.result.play,
-        recommendationFilterOptions(votes, feedback)
-      );
+      resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+        prefs,
+        votes,
+        feedback,
+        retry: async () => {
+          const retryResp = await Promise.race([
+            sendNative(payload),
+            new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 135000)),
+          ]);
+          return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+        },
+      });
     }
   } catch {}
 
@@ -1098,10 +1181,15 @@ async function maybeWelcome(port) {
       }
       try {
         if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-          resp.result.play = applyRecommendationFilter(
-            resp.result.play,
-            recommendationFilterOptions(votes, feedback)
-          );
+          resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+            prefs,
+            votes,
+            feedback,
+            retry: async () => {
+              const retryResp = await sendNative(payload);
+              return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+            },
+          });
         }
       } catch {}
       broadcast({ type: "chatResult", result: resp.result });
@@ -1467,10 +1555,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           try {
             if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
               const queuedTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
-              resp.result.play = applyRecommendationFilter(
-                resp.result.play,
-                recommendationFilterOptions(votes, feedback, { queuedTracks })
-              );
+              resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+                prefs,
+                votes,
+                feedback,
+                filterExtra: { queuedTracks },
+                retry: async () => {
+                  const retryResp = await Promise.race([
+                    sendNative(payload),
+                    new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "nextBatch timeout" }), NB_TIMEOUT)),
+                  ]);
+                  return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+                },
+              });
             }
           } catch {}
 
