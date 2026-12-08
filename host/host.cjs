@@ -446,7 +446,7 @@ function validateMimoResult(obj, lang) {
   if (Array.isArray(obj.play)) {
     play = obj.play
       .filter((t) => t && typeof t.name === "string" && t.name.trim() && typeof t.artist === "string" && t.artist.trim())
-      .map((t) => ({ name: String(t.name).trim(), artist: String(t.artist).trim(), ...(t.album ? { album: String(t.album).trim() } : {}), ...(t.query ? { query: String(t.query).trim() } : {}), ...(t.provider ? { provider: String(t.provider).trim() } : {}) }));
+      .map((t) => ({ name: String(t.name).trim(), artist: String(t.artist).trim(), ...(t.album ? { album: String(t.album).trim() } : {}), ...(t.query ? { query: String(t.query).trim() } : {}), ...(t.provider ? { provider: String(t.provider).trim() } : {}), ...(typeof t.role === "string" && ["familiar", "similar", "exploration", "closer"].includes(t.role) ? { role: t.role } : {}), ...(typeof t.reason === "string" && t.reason.trim() ? { reason: t.reason.trim() } : {}) }));
   }
   let memory = [];
   if (Array.isArray(obj.memory)) {
@@ -487,7 +487,12 @@ function buildSchema() {
             album: { type: "string" },
             provider: { type: "string" },
             query: { type: "string" },
-            streamUrl: { type: "string" }
+            streamUrl: { type: "string" },
+            role: {
+              type: "string",
+              enum: ["familiar", "similar", "exploration", "closer"]
+            },
+            reason: { type: "string" }
           },
           required: ["name", "artist"]
         }
@@ -523,6 +528,81 @@ function applyMemory(profileSummary, memory) {
     }
   }
   return lines.slice(-200).join("\n");
+}
+
+function clamp01(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(1, Math.max(0, n));
+}
+
+function buildBoundedProfileText(profile, lang) {
+  const source = profile && typeof profile === "object" && !Array.isArray(profile) ? profile : null;
+  if (!source) return "";
+
+  const isEn = lang === "en";
+  const fmtScore = (value) => clamp01(value).toFixed(2);
+  const topEntries = (obj, limit) =>
+    Object.entries(obj && typeof obj === "object" ? obj : {})
+      .map(([key, value]) => [String(key).trim(), Number(value)])
+      .filter(([key, value]) => key && Number.isFinite(value))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([key, value]) => `${key} ${fmtScore(value)}`);
+
+  const artistLines = topEntries(source.artists, 8);
+  const genreLines = topEntries(source.genres, 8);
+  const tempo = source.tempo && typeof source.tempo === "object" ? source.tempo : {};
+
+  const lines = [];
+  lines.push(isEn ? `scene: ${source.scene || "relax"}` : `场景: ${source.scene || "relax"}`);
+  if (artistLines.length) {
+    lines.push((isEn ? "artists: " : "艺人: ") + artistLines.join(", "));
+  }
+  if (genreLines.length) {
+    lines.push((isEn ? "genres: " : "风格: ") + genreLines.join(", "));
+  }
+  lines.push(
+    (isEn ? "tempo: slow " : "节奏: slow ") + fmtScore(tempo.slow) +
+      (isEn ? " / medium " : " / medium ") + fmtScore(tempo.medium) +
+      (isEn ? " / fast " : " / fast ") + fmtScore(tempo.fast)
+  );
+  lines.push(
+    (isEn ? "familiarity: " : "熟悉度: ") + fmtScore(source.familiarity) +
+      (isEn ? ", discovery: " : ", 探索度: ") + fmtScore(source.discovery)
+  );
+  return lines.join("\n");
+}
+
+function buildProfileContextBlocks(profile, listMd, memMd, lang, empty) {
+  const isEn = lang === "en";
+  const bounded = buildBoundedProfileText(profile, lang);
+  if (bounded) {
+    return [
+      isEn ? "[Music Profile (musicProfileV2)]" : "【音乐画像（musicProfileV2）】",
+      bounded,
+    ];
+  }
+  return [
+    isEn ? "[Playlist History (list.md summary)]" : "【历史播放歌单（list.md 摘要）】",
+    (listMd || "").trim() || empty,
+    "",
+    isEn ? "[Memory File (music.md summary)]" : "【历史记忆文件（music.md 摘要）】",
+    (memMd || "").trim() || empty,
+  ];
+}
+
+function playbackLearningLine(input, lang) {
+  const profile = input && typeof input === "object" ? input.musicProfileV2 : null;
+  if (profile && typeof profile === "object" && !Array.isArray(profile)) {
+    const discovery = Math.min(0.5, clamp01(profile.discovery));
+    const familiarPct = Math.round((1 - discovery) * 100);
+    const explorePct = 100 - familiarPct;
+    return lang === "en"
+      ? `Playback feedback: upweight artists/styles from Completed Tracks. When several songs by the same artist were skipped quickly, downweight or avoid that artist. Keep roughly ${familiarPct}% familiar picks and ${explorePct}% exploration, guided by the bounded profile below.`
+      : `播放反馈：参考【完整播放过的歌曲】为同艺人/同风格加权；同一艺人有多首歌被很快跳过时，降低或避开该艺人。整体保持约 ${familiarPct}% 贴合历史偏好、${explorePct}% 适度探索（以音乐画像为准）。`;
+  }
+  return ht("host.djPlaybackLearning", lang);
 }
 
 function buildPrompt(input) {
@@ -572,8 +652,10 @@ function buildPrompt(input) {
     ht("host.djNoMusic", lang),
     ht("host.djDislikedConstraint", lang),
     ht("host.djLikedPreference", lang),
-    ht("host.djPlaybackLearning", lang),
+    playbackLearningLine(input, lang),
     ht("host.djOutputFormat", lang),
+    ht("host.djRoleAssign", lang),
+    ht("host.djNoFabricatedUrl", lang),
     ht("host.djMemoryHint", lang),
     force ? ht("host.djProfileRefresh", lang) : ""
   ].filter(Boolean);
@@ -604,11 +686,7 @@ function buildPrompt(input) {
     isEn ? "[Playback Feedback Summary]" : "【播放反馈摘要】",
     feedbackSummary || empty,
     "",
-    isEn ? "[Playlist History (list.md summary)]" : "【历史播放歌单（list.md 摘要）】",
-    listMd.trim() || empty,
-    "",
-    isEn ? "[Memory File (music.md summary)]" : "【历史记忆文件（music.md 摘要）】",
-    memMd.trim() || empty,
+    ...buildProfileContextBlocks(input.musicProfileV2, listMd, memMd, lang, empty),
     "",
     isEn ? "[Profile Summary]" : "【画像摘要】",
     profile || empty,
@@ -3091,6 +3169,7 @@ readNativeMessageStream(async (msg) => {
         profileSummary,
         scene,
         djName: dj,
+        musicProfileV2: msg.musicProfileV2,
         forceProfileRefresh: false,
         forceRecommend: true,
         lang: msgLang,
@@ -3163,8 +3242,11 @@ readNativeMessageStream(async (msg) => {
         ht("host.nextBatch.recommendHint", lang),
         ht("host.djDislikedConstraint", lang),
         ht("host.djLikedPreference", lang),
-        ht("host.djPlaybackLearning", lang),
+        playbackLearningLine(msg, lang),
         ht("host.djOutputFormat", lang),
+        ht("host.djRoleAssign", lang),
+        ht("host.djNoFabricatedUrl", lang),
+        ht("host.nextBatch.roleExplain", lang),
         ht("host.djMemoryHint", lang),
         "",
         isEn ? "[likedTracks (liked)]" : "【likedTracks（赞）】",
@@ -3185,11 +3267,7 @@ readNativeMessageStream(async (msg) => {
         isEn ? "[Playback Feedback Summary]" : "【播放反馈摘要】",
         feedbackSummary || empty,
         "",
-        isEn ? "[Playlist History (list.md summary)]" : "【历史播放歌单（list.md 摘要）】",
-        listMd.trim() || empty,
-        "",
-        isEn ? "[Memory File (music.md summary)]" : "【历史记忆文件（music.md 摘要）】",
-        (memMd || "").trim() || empty,
+        ...buildProfileContextBlocks(msg.musicProfileV2, listMd, memMd, lang, empty),
         "",
         isEn ? "[Profile Summary]" : "【画像摘要】",
         profileSummary || empty,
@@ -3506,3 +3584,9 @@ readNativeMessageStream(async (msg) => {
     sendNativeMessage({ ok: false, error: String(err) });
   }
 });
+
+module.exports = {
+  buildBoundedProfileText,
+  buildProfileContextBlocks,
+  playbackLearningLine,
+};
