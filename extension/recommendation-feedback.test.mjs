@@ -5,6 +5,7 @@ import {
   applyRecommendationFilter,
   buildArtistAffinity,
   buildFeedbackSummary,
+  buildProfileConstraints,
   buildRecommendationFeedback,
   effectiveMusicMode,
   recordPlaybackFeedback,
@@ -198,4 +199,121 @@ test("preserves original order when no preference signals exist", () => {
   ];
 
   assert.deepEqual(applyRecommendationFilter(tracks), tracks);
+});
+
+test("builds bounded hard and soft constraints from musicProfileV2", () => {
+  const constraints = buildProfileConstraints({
+    version: 2,
+    artists: { fav: 1.5, meh: 0.2 },
+    genres: { chill: 1 },
+    tempo: { slow: 0.2, medium: 0.5, fast: 2 },
+    energy: 3,
+    familiarity: -1,
+    discovery: 0.4,
+    scene: "night",
+  });
+
+  assert.equal(constraints.soft.artistScore({ artist: "Fav" }), 1);
+  assert.equal(constraints.soft.artistScore({ artist: "Meh" }), 0.2);
+  assert.equal(constraints.soft.artistScore({ artist: "Unknown" }), 0);
+  assert.equal(constraints.soft.artists.fav, 1);
+  assert.equal(constraints.soft.genres.chill, 1);
+  assert.equal(constraints.soft.tempo.fast, 1);
+  assert.equal(constraints.soft.energy, 1);
+  assert.equal(constraints.soft.familiarity, 0);
+  assert.equal(constraints.soft.discovery, 0.4);
+  assert.equal(constraints.soft.scene, "night");
+  assert.equal(constraints.hard.rejectedArtistKeys.size, 0);
+});
+
+test("musicProfileV2 cannot bypass a disliked vote", () => {
+  const profile = { version: 2, artists: { "hated artist": 1 } };
+  const result = applyRecommendationFilter(
+    [{ name: "Song", artist: "Hated Artist" }],
+    {
+      votes: { "song|hatedartist": -1 },
+      musicProfileV2: profile,
+    }
+  );
+
+  assert.deepEqual(result, []);
+});
+
+test("musicProfileV2 cannot bypass repeated artist skips", () => {
+  const profile = { version: 2, artists: { "often skipped": 1 } };
+  const result = applyRecommendationFilter(
+    [{ name: "New", artist: "Often Skipped" }],
+    {
+      skippedTracks: [
+        { name: "Old 1", artist: "Often Skipped" },
+        { name: "Old 2", artist: "Often Skipped" },
+      ],
+      musicProfileV2: profile,
+    }
+  );
+
+  assert.deepEqual(result, []);
+});
+
+test("a single skip only reduces ranking, never blocks", () => {
+  const ranked = applyRecommendationFilter(
+    [
+      { name: "Fresh", artist: "Fresh Artist" },
+      { name: "OneSkip", artist: "Skipped Once" },
+      { name: "Fav", artist: "Fav" },
+      { name: "Fav2", artist: "Fav" },
+    ],
+    {
+      skippedTracks: [{ name: "Old", artist: "Skipped Once" }],
+      completedTracks: [{ name: "Old2", artist: "Fav" }],
+      exploreRatio: 0,
+    }
+  );
+
+  assert.deepEqual(
+    ranked.map((track) => track.name).sort(),
+    ["Fav", "Fav2", "Fresh", "OneSkip"]
+  );
+  const firstFav = Math.min(
+    ranked.findIndex((track) => track.name === "Fav"),
+    ranked.findIndex((track) => track.name === "Fav2")
+  );
+  const oneSkip = ranked.findIndex((track) => track.name === "OneSkip");
+  assert.ok(oneSkip > firstFav);
+});
+
+test("repeated plays cannot boost beyond the maximum profile score", () => {
+  const constraints = buildProfileConstraints({
+    version: 2,
+    artists: { fav: 99 },
+    tempo: { slow: 0, medium: 0, fast: 0 },
+  });
+  assert.equal(constraints.soft.artistScore({ artist: "Fav" }), 1);
+
+  const result = applyRecommendationFilter(
+    [{ name: "Repeat", artist: "Fav" }],
+    {
+      likedTracks: [{ name: "Repeat", artist: "Fav" }],
+      recentTracks: [{ name: "Repeat", artist: "Fav" }],
+      musicProfileV2: { version: 2, artists: { fav: 1 } },
+    }
+  );
+  assert.deepEqual(result.map((track) => track.name), ["Repeat"]);
+});
+
+test("profile soft ranking orders candidates after hard filters", () => {
+  const profile = {
+    version: 2,
+    artists: { "new one": 0.9, "new two": 0.1 },
+    tempo: { slow: 0, medium: 0, fast: 0 },
+  };
+  const result = applyRecommendationFilter(
+    [
+      { name: "Low", artist: "New Two" },
+      { name: "High", artist: "New One" },
+    ],
+    { musicProfileV2: profile }
+  );
+
+  assert.deepEqual(result.map((track) => track.name), ["High", "Low"]);
 });

@@ -35,6 +35,15 @@ function artistKey(track) {
   return normalizeVoteKey(track?.artist);
 }
 
+function clamp01(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function safeObject(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
 function pushUnique(items, track, limit) {
   const key = trackKey(track);
   const existing = items.findIndex((item) => trackKey(item) === key);
@@ -162,21 +171,77 @@ export function buildArtistAffinity({
   };
 }
 
-function rankForExploration(tracks, affinity, exploreRatio) {
+export function buildProfileConstraints(profile) {
+  const source = safeObject(profile);
+
+  const artists = {};
+  for (const [key, value] of Object.entries(safeObject(source.artists))) {
+    const normalized = normalizeVoteKey(key);
+    if (!normalized) continue;
+    artists[normalized] = clamp01(Number(value));
+  }
+
+  const genres = {};
+  for (const [key, value] of Object.entries(safeObject(source.genres))) {
+    const normalized = normalizeVoteKey(key);
+    if (!normalized) continue;
+    genres[normalized] = clamp01(Number(value));
+  }
+
+  const tempo = safeObject(source.tempo);
+
+  return {
+    hard: {
+      // musicProfileV2 carries bounded affinity scores only; it does not
+      // encode which artists were explicitly disliked. Hard filtering stays
+      // owned by trackVotesV1 and playbackFeedbackV1.
+      rejectedArtistKeys: new Set(),
+    },
+    soft: {
+      artists,
+      genres,
+      tempo: {
+        slow: clamp01(Number(tempo.slow)),
+        medium: clamp01(Number(tempo.medium)),
+        fast: clamp01(Number(tempo.fast)),
+      },
+      energy: clamp01(Number(source.energy)),
+      familiarity: clamp01(Number(source.familiarity)),
+      discovery: clamp01(Number(source.discovery)),
+      scene: typeof source.scene === "string" ? source.scene : "",
+      artistScore(track) {
+        const key = artistKey(track);
+        return key ? artists[key] ?? 0 : 0;
+      },
+    },
+  };
+}
+
+function rankForExploration(tracks, affinity, exploreRatio, profileConstraints = null) {
   const list = safeArray(tracks);
-  if (list.length < 2 || !affinity || !affinity.size) return list;
+  if (list.length < 2) return list;
+  const hasAffinity = Boolean(affinity && affinity.size);
+  const hasSoft = Boolean(profileConstraints && Object.keys(profileConstraints.soft.artists).length);
+  if (!hasAffinity && !hasSoft) return list;
 
   const familiar = [];
   const exploration = [];
   list.forEach((track, index) => {
-    const score = affinity.score(track);
-    const item = { track, score, index };
-    if (score > 0) familiar.push(item);
+    const score = hasAffinity ? affinity.score(track) : 0;
+    const soft = hasSoft ? profileConstraints.soft.artistScore(track) : 0;
+    const item = { track, score, soft, index };
+    if (hasAffinity && score > 0) familiar.push(item);
     else exploration.push(item);
   });
-  if (!familiar.length || !exploration.length) return list;
+  if (!familiar.length || !exploration.length) {
+    if (!hasSoft) return list;
+    const bucket = familiar.length ? familiar : exploration;
+    bucket.sort((a, b) => (b.soft - a.soft) || (a.index - b.index));
+    return bucket.map((item) => item.track);
+  }
 
-  familiar.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  familiar.sort((a, b) => (b.score - a.score) || (b.soft - a.soft) || (a.index - b.index));
+  exploration.sort((a, b) => (b.soft - a.soft) || (a.index - b.index));
   const ratio = Math.min(0.5, Math.max(0, Number(exploreRatio)));
   const plannedExploration = Math.max(
     1,
@@ -214,6 +279,7 @@ export function applyRecommendationFilter(
     likedTracks = [],
     dislikedTracks = [],
     exploreRatio = DEFAULT_EXPLORE_RATIO,
+    musicProfileV2 = null,
   } = {}
 ) {
   const voteMap = votes && typeof votes === "object" ? votes : {};
@@ -250,7 +316,8 @@ export function applyRecommendationFilter(
     return true;
   });
 
-  return rankForExploration(filtered, affinity, exploreRatio);
+  const profileConstraints = musicProfileV2 ? buildProfileConstraints(musicProfileV2) : null;
+  return rankForExploration(filtered, affinity, exploreRatio, profileConstraints);
 }
 
 export function buildFeedbackSummary(feedback) {
