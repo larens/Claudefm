@@ -6,6 +6,7 @@ import {
   buildArtistAffinity,
   buildFeedbackSummary,
   buildProfileConstraints,
+  buildRadioPolicy,
   buildRecommendationFeedback,
   effectiveMusicMode,
   recordPlaybackFeedback,
@@ -316,4 +317,108 @@ test("profile soft ranking orders candidates after hard filters", () => {
   );
 
   assert.deepEqual(result.map((track) => track.name), ["High", "Low"]);
+});
+
+test("radio policy defaults to a 0.30 exploration ratio", () => {
+  const policy = buildRadioPolicy();
+  assert.equal(policy.explorationRatio, 0.3);
+});
+
+test("two consecutive completions raise exploration ratio by 0.05 each", () => {
+  const first = buildRadioPolicy({ event: { type: "completed", at: 1 } });
+  const second = buildRadioPolicy({
+    previous: first,
+    event: { type: "completed", at: 2 },
+  });
+
+  assert.equal(first.explorationRatio, 0.35);
+  assert.equal(second.explorationRatio, 0.4);
+});
+
+test("completions clamp the exploration ratio at 0.50", () => {
+  const policy = buildRadioPolicy({
+    previous: { explorationRatio: 0.45 },
+    event: { type: "completed" },
+  });
+
+  assert.equal(policy.explorationRatio, 0.5);
+});
+
+test("two consecutive skips lower exploration ratio by 0.10 each", () => {
+  const first = buildRadioPolicy({ event: { type: "skipped", at: 1 } });
+  const second = buildRadioPolicy({
+    previous: first,
+    event: { type: "skipped", at: 2 },
+  });
+
+  assert.equal(first.explorationRatio, 0.2);
+  assert.equal(second.explorationRatio, 0.1);
+});
+
+test("skips clamp the exploration ratio at 0.00", () => {
+  const policy = buildRadioPolicy({
+    previous: { explorationRatio: 0.05 },
+    event: { type: "skipped" },
+  });
+
+  assert.equal(policy.explorationRatio, 0);
+});
+
+test("explicit like adds 0.10 and explicit dislike subtracts 0.20", () => {
+  const liked = buildRadioPolicy({ event: { type: "liked" } });
+  const disliked = buildRadioPolicy({
+    previous: liked,
+    event: { type: "disliked" },
+  });
+
+  assert.equal(liked.explorationRatio, 0.4);
+  assert.equal(disliked.explorationRatio, 0.2);
+});
+
+test("scene discover starts the exploration ratio at 0.45", () => {
+  const policy = buildRadioPolicy({ scene: "discover" });
+  assert.equal(policy.explorationRatio, 0.45);
+});
+
+test("discover start stays bounded by the 0.50 cap", () => {
+  const policy = buildRadioPolicy({
+    scene: "discover",
+    event: { type: "completed" },
+  });
+
+  assert.equal(policy.explorationRatio, 0.5);
+});
+
+test("radio policy accumulates role-aware played/completed/skipped seconds", () => {
+  const policy = buildRadioPolicy({
+    events: [
+      { type: "completed", playedSeconds: 180, role: "familiar", at: 1 },
+      { type: "skipped", playedSeconds: 6, role: "exploration", at: 2 },
+    ],
+  });
+
+  assert.equal(policy.playedSeconds, 186);
+  assert.equal(policy.completedSeconds, 180);
+  assert.equal(policy.skippedSeconds, 6);
+  assert.equal(policy.roles.familiar.completed, 180);
+  assert.equal(policy.roles.exploration.skipped, 6);
+});
+
+test("discover-derived exploration ratio still blocks rejected artists", () => {
+  const policy = buildRadioPolicy({ scene: "discover" });
+  const result = applyRecommendationFilter(
+    [
+      { name: "New A", artist: "Often Skipped" },
+      { name: "New B", artist: "Fresh" },
+    ],
+    {
+      skippedTracks: [
+        { name: "Old 1", artist: "Often Skipped" },
+        { name: "Old 2", artist: "Often Skipped" },
+      ],
+      exploreRatio: policy.explorationRatio,
+    }
+  );
+
+  assert.deepEqual(result.map((track) => track.name), ["New B"]);
 });

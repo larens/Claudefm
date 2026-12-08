@@ -1,6 +1,8 @@
 import {
   applyRecommendationFilter,
+  buildArtistAffinity,
   buildFeedbackSummary,
+  buildRadioPolicy,
   buildRecommendationFeedback,
   effectiveMusicMode,
   recordPlaybackFeedback,
@@ -8,12 +10,14 @@ import {
 import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
 import { buildMusicProfile } from "./music-profile.js";
 import { verifyNcmCandidates } from "./ncm-candidate.js";
+import { buildRadioBatch } from "./radio-batch.js";
 
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
 const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
 const PLAYBACK_DIAGNOSTICS_KEY = "playbackDiagnosticsV1";
 const MUSIC_MODE_RECOVERY_KEY = "musicModeRecoveryV1";
+const RADIO_POLICY_KEY = "radioPolicyV1";
 const MUSIC_PROFILE_KEY = "musicProfileV2";
 const MUSIC_PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEEDBACK_STATE_SIZE = 200;
@@ -102,6 +106,24 @@ async function saveMusicModeRecovery(recovery) {
   };
   await chrome.storage.local.set({ [MUSIC_MODE_RECOVERY_KEY]: next });
   return next;
+}
+
+async function getRadioPolicy() {
+  const stored = await chrome.storage.local.get(RADIO_POLICY_KEY);
+  const policy = stored?.[RADIO_POLICY_KEY];
+  return policy && typeof policy === "object" ? policy : null;
+}
+
+async function saveRadioPolicy(policy) {
+  await chrome.storage.local.set({ [RADIO_POLICY_KEY]: policy });
+  return policy;
+}
+
+async function updateRadioPolicy(event, { scene = "relax" } = {}) {
+  const previous = await getRadioPolicy();
+  const policy = buildRadioPolicy({ previous, event, scene });
+  await saveRadioPolicy(policy);
+  return policy;
 }
 
 function sceneForHour(hour = new Date().getHours()) {
@@ -246,8 +268,32 @@ function recommendationFilterOptions(votes, feedback, extra = {}) {
     skippedTracks: feedback.recentSkippedTracks,
     likedTracks: feedback.likedTracks,
     dislikedTracks: feedback.dislikedTracks,
+    musicProfileV2: extra.musicProfileV2 ?? null,
+    exploreRatio: extra.exploreRatio,
     ...extra,
   };
+}
+
+function buildRadioBatchForQueue(
+  filtered,
+  { musicProfileV2, feedback, queue = [], exploreRatio, lang = currentLang } = {}
+) {
+  const affinity = buildArtistAffinity({
+    completedTracks: feedback.recentCompletedTracks,
+    skippedTracks: feedback.recentSkippedTracks,
+    likedTracks: feedback.likedTracks,
+    dislikedTracks: feedback.dislikedTracks,
+  });
+  return buildRadioBatch({
+    candidates: filtered,
+    musicProfileV2,
+    queue,
+    recentTracks: feedback.recentTracks,
+    exploreRatio,
+    rejectedArtists: [...affinity.rejectedArtists],
+    likedTracks: feedback.likedTracks,
+    lang,
+  });
 }
 
 function formatLocalDateKey(date = new Date()) {
@@ -585,7 +631,18 @@ async function warmCacheTracks(tracks) {
   }
 }
 
-async function verifyAndFilterNcmPlay(suggestions, { prefs, votes, feedback, filterExtra, retry } = {}) {
+async function verifyAndFilterNcmPlay(
+  suggestions,
+  {
+    prefs,
+    votes,
+    feedback,
+    filterExtra = {},
+    musicProfileV2 = null,
+    exploreRatio,
+    retry,
+  } = {}
+) {
   const ncmApiBase = (prefs?.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
   let { verified, failures } = await verifyNcmCandidates(suggestions, { ncmApiBase });
   if (verified.length === 0 && typeof retry === "function") {
@@ -598,14 +655,72 @@ async function verifyAndFilterNcmPlay(suggestions, { prefs, votes, feedback, fil
   }
   if (verified.length === 0) {
     await recordNcmCandidateDiagnostics(failures);
-    return [];
+    return { ok: false, play: [], error: "no-playable-tracks" };
   }
   void cacheVerifiedNcmCandidates(verified);
   try {
-    return applyRecommendationFilter(verified, recommendationFilterOptions(votes, feedback, filterExtra));
-  } catch {
-    return verified;
+    const play = applyRecommendationFilter(
+      verified,
+      recommendationFilterOptions(votes, feedback, {
+        ...filterExtra,
+        musicProfileV2,
+        exploreRatio,
+      })
+    );
+    return { ok: true, play };
+  } catch (error) {
+    await recordRecommendationFilterFailure(error);
+    return {
+      ok: false,
+      play: [],
+      error: "recommendation-filter-failed",
+      publicMessage: bgT(
+        "推荐筛选失败，已停止播放以避免未经筛选的歌曲。",
+        "Recommendation filtering failed; stopped before playing unfiltered tracks."
+      ),
+    };
   }
+}
+
+async function recordRecommendationFilterFailure(error) {
+  const message = error?.message ? String(error.message) : String(error);
+  console.error("[background] recommendation filter failed", error);
+  try {
+    const state = await getPlaybackDiagnosticsState();
+    await savePlaybackDiagnosticsState([
+      ...state,
+      {
+        context: "recommendation",
+        message: `recommendation filter failed: ${message}`.slice(0, 500),
+        audioError: "",
+        streamUrl: "",
+        track: { name: "", artist: "" },
+        stage: "filter",
+        startedAt: 0,
+        resolvedAt: 0,
+        loadedAt: 0,
+        playedAt: 0,
+        preloadStatus: "",
+        cacheHit: false,
+        retryCount: 0,
+        at: Date.now(),
+        classification: "filter-error",
+      },
+    ]);
+  } catch {}
+  broadcast({
+    type: "player.error",
+    error: message,
+    context: "recommendation",
+    audioError: "",
+    streamUrl: "",
+    classification: "filter-error",
+    canRetry: false,
+    publicMessage: bgT(
+      "推荐筛选失败，已停止播放以避免未经筛选的歌曲。",
+      "Recommendation filtering failed; stopped before playing unfiltered tracks."
+    ),
+  });
 }
 
 async function recordNcmCandidateDiagnostics(failures) {
@@ -672,7 +787,9 @@ async function handleGeneratedMusicResponse(resp, ctx = {}) {
   try {
     resp.result.play = applyRecommendationFilter(
       resp.result.play,
-      recommendationFilterOptions(votes, feedback)
+      recommendationFilterOptions(votes, feedback, {
+        musicProfileV2: ctx.musicProfileV2 ?? null,
+      })
     );
   } catch {}
   if (!Array.isArray(resp.result.play) || resp.result.play.length === 0) {
@@ -869,10 +986,14 @@ async function onChat(text, options = {}) {
 
   try {
     if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-      resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+      const radioPolicy = await getRadioPolicy();
+      const exploreRatio = radioPolicy?.explorationRatio;
+      const filtered = await verifyAndFilterNcmPlay(resp.result.play, {
         prefs,
         votes,
         feedback,
+        musicProfileV2,
+        exploreRatio,
         retry: async () => {
           const retryResp = await Promise.race([
             sendNative(payload),
@@ -881,8 +1002,31 @@ async function onChat(text, options = {}) {
           return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
         },
       });
+      if (!filtered.ok) {
+        if (filtered.error === "recommendation-filter-failed") {
+          broadcast({
+            type: "chatResult",
+            result: { say: filtered.publicMessage, play: [] },
+          });
+          return;
+        }
+        resp.result.play = [];
+      } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+        resp.result.play = [];
+      } else {
+        const batch = buildRadioBatchForQueue(filtered.play, {
+          musicProfileV2,
+          feedback,
+          exploreRatio,
+        });
+        resp.result.play = batch.play;
+        resp.result.batchSummary = batch.batchSummary;
+        resp.result.segue = batch.segue;
+      }
     }
-  } catch {}
+  } catch (error) {
+    console.warn("[background] chat recommendation pipeline failed", error);
+  }
 
   broadcast({ type: "chatResult", result: resp.result, toolContext: resp.toolContext || null });
   try {
@@ -1181,17 +1325,44 @@ async function maybeWelcome(port) {
       }
       try {
         if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-          resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+          const radioPolicy = await getRadioPolicy();
+          const exploreRatio = radioPolicy?.explorationRatio;
+          const filtered = await verifyAndFilterNcmPlay(resp.result.play, {
             prefs,
             votes,
             feedback,
+            musicProfileV2,
+            exploreRatio,
             retry: async () => {
               const retryResp = await sendNative(payload);
               return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
             },
           });
+          if (!filtered.ok) {
+            if (filtered.error === "recommendation-filter-failed") {
+              broadcast({
+                type: "chatResult",
+                result: { say: filtered.publicMessage, play: [] },
+              });
+              return;
+            }
+            resp.result.play = [];
+          } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+            resp.result.play = [];
+          } else {
+            const batch = buildRadioBatchForQueue(filtered.play, {
+              musicProfileV2,
+              feedback,
+              exploreRatio,
+            });
+            resp.result.play = batch.play;
+            resp.result.batchSummary = batch.batchSummary;
+            resp.result.segue = batch.segue;
+          }
         }
-      } catch {}
+      } catch (error) {
+        console.warn("[background] welcome recommendation pipeline failed", error);
+      }
       broadcast({ type: "chatResult", result: resp.result });
       try {
         await appendDailyConversation("welcome", "", resp.result);
@@ -1306,6 +1477,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const state = await getPlaybackFeedbackState();
           const next = recordPlaybackFeedback(state, msg.event || {});
           await savePlaybackFeedbackState(next);
+          const type = msg.event?.type;
+          if (type === "completed" || type === "skipped") {
+            await updateRadioPolicy(msg.event, { scene: sceneForHour() });
+          }
         } catch (error) {
           console.warn("[background] playback feedback save failed", error);
         }
@@ -1333,16 +1508,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true });
         return;
       }
-      if (msg.type === "trackVote" && Number(msg.vote) === -1) {
+      if (
+        msg.type === "trackVote" &&
+        (Number(msg.vote) === 1 || Number(msg.vote) === -1)
+      ) {
         try {
-          const state = await getPlaybackFeedbackState();
-          const next = recordPlaybackFeedback(state, {
-            type: "skipped",
-            track: msg.track || {},
-            listenedMs: 0,
-            at: Date.now(),
-          });
-          await savePlaybackFeedbackState(next);
+          const vote = Number(msg.vote);
+          if (vote === -1) {
+            const state = await getPlaybackFeedbackState();
+            const next = recordPlaybackFeedback(state, {
+              type: "skipped",
+              track: msg.track || {},
+              listenedMs: 0,
+              at: Date.now(),
+            });
+            await savePlaybackFeedbackState(next);
+          }
+          await updateRadioPolicy(
+            {
+              type: vote === 1 ? "liked" : "disliked",
+              track: msg.track || {},
+              at: Date.now(),
+            },
+            { scene: sceneForHour() }
+          );
         } catch (error) {
           console.warn("[background] track vote feedback save failed", error);
         }
@@ -1466,6 +1655,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                   genResp.result.play,
                   recommendationFilterOptions(votes, feedback, {
                     queuedTracks: msg.recentTracks || [],
+                    musicProfileV2,
                   })
                 );
               } catch {}
@@ -1555,11 +1745,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           try {
             if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
               const queuedTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
-              resp.result.play = await verifyAndFilterNcmPlay(resp.result.play, {
+              const radioPolicy = await getRadioPolicy();
+              const exploreRatio = radioPolicy?.explorationRatio;
+              const filtered = await verifyAndFilterNcmPlay(resp.result.play, {
                 prefs,
                 votes,
                 feedback,
                 filterExtra: { queuedTracks },
+                musicProfileV2,
+                exploreRatio,
                 retry: async () => {
                   const retryResp = await Promise.race([
                     sendNative(payload),
@@ -1568,8 +1762,36 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                   return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
                 },
               });
+              if (!filtered.ok) {
+                if (filtered.error === "recommendation-filter-failed") {
+                  void sendOffscreenCommand("player.nextBatchResult", {
+                    result: { play: [] },
+                    ttsAudioUrl: "",
+                  });
+                  broadcast({
+                    type: "chatNotify",
+                    result: { say: filtered.publicMessage, play: [] },
+                  });
+                  return;
+                }
+                resp.result.play = [];
+              } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+                resp.result.play = [];
+              } else {
+                const batch = buildRadioBatchForQueue(filtered.play, {
+                  musicProfileV2,
+                  feedback,
+                  queue: queuedTracks,
+                  exploreRatio,
+                });
+                resp.result.play = batch.play;
+                resp.result.batchSummary = batch.batchSummary;
+                resp.result.segue = batch.segue;
+              }
             }
-          } catch {}
+          } catch (error) {
+            console.warn("[background] nextBatch recommendation pipeline failed", error);
+          }
 
           void prependListSection("nextBatch", resp.result).catch(() => {});
           try {

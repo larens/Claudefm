@@ -902,6 +902,13 @@ function renderQueue() {
         if (next === 0) delete trackVotes[key];
         else trackVotes[key] = 1;
         await saveTrackVotes();
+        if (next === 1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: 1,
+            track: { name: t.name, artist: t.artist },
+          });
+        }
         renderQueue();
       });
 
@@ -1499,6 +1506,13 @@ function renderHistoryList() {
           if (next === 0) delete trackVotes[key];
           else trackVotes[key] = 1;
           await saveTrackVotes();
+          if (next === 1) {
+            void chrome.runtime.sendMessage({
+              type: "trackVote",
+              vote: 1,
+              track: { name: t?.name, artist: t?.artist },
+            });
+          }
           renderHistoryList();
           renderQueue();
         });

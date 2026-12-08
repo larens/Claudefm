@@ -44,6 +44,8 @@ function cloneTrack(track) {
     provider: track.provider || "",
     cover: track.cover || "",
     durationMs: track.durationMs || 0,
+    role: track.role || "",
+    reason: track.reason || "",
   };
 }
 
@@ -152,7 +154,7 @@ async function sendPlaybackDiagnostic(input) {
 function currentMusicTrack() {
   const track = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
   return track && !isSpeechItem(track) && track.name && track.artist
-    ? { name: track.name, artist: track.artist }
+    ? { name: track.name, artist: track.artist, role: track.role || "" }
     : null;
 }
 
@@ -176,6 +178,7 @@ async function recordSkippedPlayback(nextIndex) {
     type: "skipped",
     track,
     listenedMs,
+    playedSeconds: listenedMs / 1000,
     at: Date.now(),
   });
   activePlaybackFeedbackSent = true;
@@ -925,11 +928,20 @@ function bindAudioEvents(audio) {
     const finishedIndex = queueIndex;
     const finished = queue[finishedIndex];
     const track = finished && !isSpeechItem(finished) && finished.name && finished.artist
-      ? { name: finished.name, artist: finished.artist }
+      ? { name: finished.name, artist: finished.artist, role: finished.role || "" }
       : null;
     if (track && !activePlaybackFeedbackSent) {
       activePlaybackFeedbackSent = true;
-      await sendPlaybackFeedback({ type: "completed", track, at: Date.now() });
+      const playedSeconds =
+        Number.isFinite(activeAudio.duration) && activeAudio.duration > 0
+          ? Number(activeAudio.duration)
+          : Number(finished?.durationMs || 0) / 1000;
+      await sendPlaybackFeedback({
+        type: "completed",
+        track,
+        playedSeconds,
+        at: Date.now(),
+      });
     }
     if (segmentTarget <= 0) resetLyricSegment();
     if (finished && !isSpeechItem(finished)) {

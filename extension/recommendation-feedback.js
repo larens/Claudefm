@@ -3,6 +3,14 @@ const MAX_RECENT_ITEMS = 100;
 const ARTIST_BLOCK_SCORE = -2;
 const DEFAULT_EXPLORE_RATIO = 0.3;
 const GENERATIVE_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const EXPLORE_RATIO_MIN = 0;
+const EXPLORE_RATIO_MAX = 0.5;
+const DISCOVER_SCENE_RATIO = 0.45;
+const EXPLORE_COMPLETION_DELTA = 0.05;
+const EXPLORE_SKIP_DELTA = -0.1;
+const EXPLORE_LIKE_DELTA = 0.1;
+const EXPLORE_DISLIKE_DELTA = -0.2;
+const RADIO_POLICY_ROLES = new Set(["familiar", "similar", "exploration", "closer"]);
 
 export function effectiveMusicMode({ configuredMode, lastGenerativeFailureAt } = {}) {
   const mode = String(configuredMode || "netease");
@@ -38,6 +46,22 @@ function artistKey(track) {
 function clamp01(value) {
   if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));
+}
+
+function clampExploreRatio(value) {
+  if (!Number.isFinite(value)) return DEFAULT_EXPLORE_RATIO;
+  const clamped = Math.min(EXPLORE_RATIO_MAX, Math.max(EXPLORE_RATIO_MIN, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+function nonNegativeSeconds(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+function normalizePolicyRole(value) {
+  const role = String(value || "").toLowerCase().trim();
+  return RADIO_POLICY_ROLES.has(role) ? role : "";
 }
 
 function safeObject(value) {
@@ -214,6 +238,91 @@ export function buildProfileConstraints(profile) {
         return key ? artists[key] ?? 0 : 0;
       },
     },
+  };
+}
+
+export function buildRadioPolicy(input = {}) {
+  const previous = safeObject(input.previous);
+  const scene = typeof input.scene === "string" ? input.scene : "";
+
+  let ratio;
+  if (Number.isFinite(Number(previous.explorationRatio))) {
+    ratio = Number(previous.explorationRatio);
+  } else if (scene === "discover") {
+    ratio = DISCOVER_SCENE_RATIO;
+  } else {
+    ratio = DEFAULT_EXPLORE_RATIO;
+  }
+
+  const seconds = {
+    played: nonNegativeSeconds(previous.playedSeconds),
+    completed: nonNegativeSeconds(previous.completedSeconds),
+    skipped: nonNegativeSeconds(previous.skippedSeconds),
+  };
+
+  const roles = {};
+  for (const [role, stats] of Object.entries(safeObject(previous.roles))) {
+    const normalized = normalizePolicyRole(role);
+    if (!normalized || !stats || typeof stats !== "object") continue;
+    roles[normalized] = {
+      played: nonNegativeSeconds(stats.played),
+      completed: nonNegativeSeconds(stats.completed),
+      skipped: nonNegativeSeconds(stats.skipped),
+    };
+  }
+
+  const events = Array.isArray(input.events)
+    ? input.events
+    : input.event && typeof input.event === "object"
+      ? [input.event]
+      : [];
+
+  let updatedAt = Number.isFinite(Number(previous.updatedAt))
+    ? Number(previous.updatedAt)
+    : 0;
+
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    const type = String(event.type || "");
+    const playedSeconds = nonNegativeSeconds(event.playedSeconds);
+    const role = normalizePolicyRole(event.role);
+
+    if (type === "completed") {
+      ratio += EXPLORE_COMPLETION_DELTA;
+      seconds.played += playedSeconds;
+      seconds.completed += playedSeconds;
+      if (role) {
+        roles[role] = roles[role] || { played: 0, completed: 0, skipped: 0 };
+        roles[role].played += playedSeconds;
+        roles[role].completed += playedSeconds;
+      }
+    } else if (type === "skipped") {
+      ratio += EXPLORE_SKIP_DELTA;
+      seconds.played += playedSeconds;
+      seconds.skipped += playedSeconds;
+      if (role) {
+        roles[role] = roles[role] || { played: 0, completed: 0, skipped: 0 };
+        roles[role].played += playedSeconds;
+        roles[role].skipped += playedSeconds;
+      }
+    } else if (type === "liked") {
+      ratio += EXPLORE_LIKE_DELTA;
+    } else if (type === "disliked") {
+      ratio += EXPLORE_DISLIKE_DELTA;
+    }
+
+    const at = Number(event.at);
+    if (Number.isFinite(at) && at > 0) updatedAt = at;
+  }
+
+  return {
+    explorationRatio: clampExploreRatio(ratio),
+    playedSeconds: seconds.played,
+    completedSeconds: seconds.completed,
+    skippedSeconds: seconds.skipped,
+    roles,
+    updatedAt: updatedAt || Date.now(),
+    scene,
   };
 }
 
