@@ -100,12 +100,12 @@ pip install musicdl
 ./services/musicdl/start.sh
 ```
 
-服务默认运行在 `http://localhost:3001`，扩展会在激活后自动检查并请求启动，因此无需手动保持终端进程。
+服务默认运行在 `http://localhost:3001`。扩展激活时会自动检查 MusicDL 健康状态。
 
-macOS 用户可以安装开机自启动服务：
+macOS 可以安装 LaunchAgent，由系统负责启动并保持服务运行：
 
 ```bash
-launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/com.claudefm.musicdl.plist"
+./services/musicdl/install-launch-agent.sh
 ```
 
 验证服务：

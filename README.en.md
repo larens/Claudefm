@@ -6,6 +6,7 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
 
 - Chat and recommendations via Native Messaging to your local Claude Code CLI
 - Local data stored by the host on disk; extension state in `chrome.storage.local`
+- Music playback via a local MusicDL search and full-audio proxy service
 
 <img src="https://github.com/larens/Claudefm/blob/main/docs/superpowers/specs/demo.png?raw=true" alt="Demo">
 
@@ -97,17 +98,31 @@ The installer will automatically:
 
 ### 3. Start Music Source (MusicDL)
 
-Music playback depends on a locally running [MusicDL](https://github.com/larens/musicdl) service. The project has integrated this service in `services/musicdl/`.
+Music playback depends on a locally running [MusicDL](https://github.com/larens/musicdl) service. The project includes the search and audio proxy service at `services/musicdl/musicdl_server.py`. The legacy NeteaseCloudMusicApi service has been removed.
 
 ```bash
 # Install MusicDL dependencies (first time only)
 pip install musicdl
 
 # Start search and audio proxy
-cd services/musicdl && python3 musicdl_server.py
+./services/musicdl/start.sh
 ```
 
-The service runs on `http://localhost:3001` by default. No additional configuration is needed — the extension connects automatically.
+The service runs on `http://localhost:3001` by default. The extension checks MusicDL health automatically when it is activated.
+
+On macOS, install the LaunchAgent to start and keep the service running:
+
+```bash
+./services/musicdl/install-launch-agent.sh
+```
+
+Verify the service:
+
+```bash
+curl -sS http://127.0.0.1:3001/health
+```
+
+A response of `{"ok":true,"service":"musicdl","port":3001}` means the service is healthy.
 
 ### 4. Configure TTS (DJ Voice)
 
@@ -262,7 +277,8 @@ Typical contents:
 - Or set `CLAUDE_BIN` to the absolute executable path
 
 - Songs won't play (music source issue)
-- Confirm MusicDL is running at `http://localhost:3001`
+- Run `./services/musicdl/start.sh` to start MusicDL at `http://localhost:3001`
+- Run `curl -sS http://127.0.0.1:3001/health` to confirm the service is healthy
 - Check "MusicDL Source URL" in settings
 - MusicDL only serves complete audio allowed by its sources; unavailable candidates are skipped
 
