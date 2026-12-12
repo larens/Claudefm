@@ -1,5 +1,4 @@
-const DEFAULT_NCM_API_BASE = "http://localhost:3000";
-const SEARCH_LIMIT = 10;
+const DEFAULT_MUSICDL_API_BASE = "http://localhost:3001";
 const MAX_SONG_CANDIDATES = 6;
 const PROXY_RANGE_HEADER = "bytes=0-31";
 const VALIDATE_TIMEOUT_MS = 3000;
@@ -15,7 +14,7 @@ const ALBUM_CANDIDATE_INCLUDES_QUERY = 4;
 const ALBUM_QUERY_INCLUDES_CANDIDATE = 2;
 const MAX_SCORE = NAME_EXACT + ARTIST_EXACT + ALBUM_EXACT;
 
-export function normalizeNcmText(value) {
+export function normalizeTrackText(value) {
   return String(value ?? "").trim().toLowerCase().replace(/\s+/g, "");
 }
 
@@ -27,24 +26,24 @@ function textMatchScore(queryText, candidateText, exact, candidateIncludes, quer
   return 0;
 }
 
-export function scoreNcmMatch(query = {}, candidate = {}) {
+export function scoreTrackMatch(query = {}, candidate = {}) {
   const name = textMatchScore(
-    normalizeNcmText(query.name),
-    normalizeNcmText(candidate.name),
+    normalizeTrackText(query.name),
+    normalizeTrackText(candidate.name),
     NAME_EXACT,
     NAME_CANDIDATE_INCLUDES_QUERY,
     NAME_QUERY_INCLUDES_CANDIDATE
   );
   const artist = textMatchScore(
-    normalizeNcmText(query.artist),
-    normalizeNcmText(candidate.artist),
+    normalizeTrackText(query.artist),
+    normalizeTrackText(candidate.artist),
     ARTIST_EXACT,
     ARTIST_CANDIDATE_INCLUDES_QUERY,
     ARTIST_QUERY_INCLUDES_CANDIDATE
   );
   const album = textMatchScore(
-    normalizeNcmText(query.album),
-    normalizeNcmText(candidate.album),
+    normalizeTrackText(query.album),
+    normalizeTrackText(candidate.album),
     ALBUM_EXACT,
     ALBUM_CANDIDATE_INCLUDES_QUERY,
     ALBUM_QUERY_INCLUDES_CANDIDATE
@@ -52,13 +51,8 @@ export function scoreNcmMatch(query = {}, candidate = {}) {
   return name + artist + album;
 }
 
-function ncmSimilarity(score) {
+function trackSimilarity(score) {
   return MAX_SCORE > 0 ? Math.max(0, Math.min(1, Number(score) / MAX_SCORE)) : 0;
-}
-
-function normalizeBase(ncmApiBase) {
-  const base = String(ncmApiBase || DEFAULT_NCM_API_BASE).replace(/\/+$/, "");
-  return base || DEFAULT_NCM_API_BASE;
 }
 
 function suggestionTrack(suggestion) {
@@ -80,16 +74,13 @@ function searchKeywords(track) {
   return [track.name, track.artist].filter(Boolean).join(" ").trim();
 }
 
-function searchUrl(base, keywords) {
-  return `${base}/cloudsearch?keywords=${encodeURIComponent(keywords)}&limit=${SEARCH_LIMIT}&type=1`;
-}
-
-function songUrlEndpoint(base, id) {
-  return `${base}/song/url?id=${encodeURIComponent(String(id))}`;
-}
-
 function proxyUrl(base, songUrl) {
   return `${base}/audio/proxy?url=${encodeURIComponent(songUrl)}`;
+}
+
+function normalizeBase(value, fallback) {
+  const base = String(value || fallback).replace(/\/+$/, "");
+  return base || fallback;
 }
 
 function failure(classification, track, message) {
@@ -100,24 +91,11 @@ function failure(classification, track, message) {
   };
 }
 
-function buildVerifiedCandidate(entry, proxied, songId, track) {
-  const { name, artist, album } = entry.candidate;
-  const role = track.role ? String(track.role) : "";
-  const reason = track.reason ? String(track.reason) : "";
-  return {
-    provider: "netease",
-    name,
-    artist,
-    ...(album ? { album } : {}),
-    track: { name, artist },
-    streamUrl: proxied,
-    ncmId: songId,
-    similarity: entry.similarity,
-    cover: entry.song?.al?.picUrl || "",
-    durationMs: Number(entry.song?.dt) || 0,
-    ...(role ? { role } : {}),
-    ...(reason ? { reason } : {}),
-  };
+function candidateDurationMs(song) {
+  const seconds = Number(song?.duration_s ?? song?.dt);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000);
+  const direct = Number(song?.durationMs);
+  return Number.isFinite(direct) && direct > 0 ? Math.round(direct) : 0;
 }
 
 export async function validateProxyAudio(url, options = {}) {
@@ -155,8 +133,8 @@ export async function validateProxyAudio(url, options = {}) {
   }
 }
 
-export async function verifyNcmCandidate(suggestion, options = {}) {
-  const base = normalizeBase(options.ncmApiBase);
+export async function verifyMusicdlCandidate(suggestion, options = {}) {
+  const musicdlBase = normalizeBase(options.musicdlApiBase, DEFAULT_MUSICDL_API_BASE);
   const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
   const track = suggestionTrack(suggestion);
   if (!track) {
@@ -167,46 +145,39 @@ export async function verifyNcmCandidate(suggestion, options = {}) {
     return { ok: false, failure: failure("no-track", track, "missing search keywords") };
   }
 
-  let searchResp;
+  let songs = [];
   try {
-    searchResp = await fetchImpl(searchUrl(base, keywords));
-  } catch (error) {
-    return { ok: false, failure: failure("no-track", track, `NCM search failed: ${error?.message || error}`) };
-  }
-  if (!searchResp?.ok) {
-    return { ok: false, failure: failure("no-track", track, `NCM search HTTP ${searchResp?.status ?? "error"}`) };
-  }
+    const musicdlResp = await fetchImpl(`${musicdlBase}/search?keyword=${encodeURIComponent(keywords)}`);
+    if (musicdlResp?.ok) {
+      const musicdlData = await musicdlResp.json();
+      if (Array.isArray(musicdlData?.results)) songs = musicdlData.results;
+    }
+  } catch {}
 
-  let searchData;
-  try {
-    searchData = await searchResp.json();
-  } catch {
-    return { ok: false, failure: failure("no-track", track, "NCM search response invalid") };
-  }
-
-  const songs = Array.isArray(searchData?.result?.songs) ? searchData.result.songs : [];
   if (songs.length === 0) {
-    return { ok: false, failure: failure("no-track", track, "no matching NCM track") };
+    return { ok: false, failure: failure("no-track", track, "no matching MusicDL track") };
   }
 
   const candidates = songs
     .map((song) => {
-      const candidateName = String(song?.name || "").trim();
-      const candidateArtist = (Array.isArray(song?.ar) ? song.ar : [])
-        .map((a) => String(a?.name || "").trim())
-        .filter(Boolean)
-        .join(", ");
-      const candidateAlbum = String(song?.al?.name || song?.alia?.[0] || "").trim();
-      const score = scoreNcmMatch(track, {
+      const candidateName = String(song?.song_name || song?.name || "").trim();
+      const candidateArtist = String(song?.singers || song?.artist || "").trim() ||
+        (Array.isArray(song?.ar) ? song.ar : [])
+          .map((a) => String(a?.name || "").trim())
+          .filter(Boolean)
+          .join(", ");
+      const candidateAlbum = String(song?.album || song?.al?.name || song?.alia?.[0] || "").trim();
+      const score = scoreTrackMatch(track, {
         name: candidateName,
         artist: candidateArtist,
         album: candidateAlbum,
       });
       return {
         song,
+        musicdlSong: song?.streamUrl ? song : null,
         candidate: { name: candidateName, artist: candidateArtist, album: candidateAlbum },
         score,
-        similarity: ncmSimilarity(score),
+        similarity: trackSimilarity(score),
       };
     })
     .filter((entry) => entry.candidate.name)
@@ -217,60 +188,43 @@ export async function verifyNcmCandidate(suggestion, options = {}) {
   let lastMessage = "no playable song URL";
 
   for (const entry of candidates) {
-    const songId = entry.song?.id;
-    if (songId === undefined || songId === null) continue;
-
-    let urlResp;
-    try {
-      urlResp = await fetchImpl(songUrlEndpoint(base, songId));
-    } catch (error) {
-      lastMessage = `song/url failed: ${error?.message || error}`;
-      continue;
-    }
-    if (!urlResp?.ok) {
-      lastMessage = `song/url HTTP ${urlResp?.status ?? "error"}`;
-      continue;
-    }
-
-    let urlData;
-    try {
-      urlData = await urlResp.json();
-    } catch {
-      lastMessage = "song/url response invalid";
-      continue;
-    }
-    const songUrl = urlData?.data?.[0]?.url;
-    if (!songUrl) {
-      lastMessage = "song URL empty (may need login)";
-      continue;
-    }
-
-    const proxied = proxyUrl(base, songUrl);
-    const valid = await validateProxyAudio(proxied, {
-      fetchImpl,
-      timeoutMs: options.validateTimeoutMs,
-    });
-    if (!valid) {
+    const musicdlSong = entry.musicdlSong;
+    if (musicdlSong?.streamUrl) {
       classification = "url-http";
-      lastMessage = "NCM proxy audio unavailable";
-      continue;
+      lastMessage = "MusicDL proxy audio unavailable";
+      const proxied = proxyUrl(musicdlBase, musicdlSong.streamUrl);
+      const valid = await validateProxyAudio(proxied, { fetchImpl, timeoutMs: options.validateTimeoutMs });
+      if (valid) {
+        return {
+          ok: true,
+          candidate: {
+            provider: String(musicdlSong.source || "musicdl").replace(/MusicClient$/, "").toLowerCase(),
+            name: entry.candidate.name,
+            artist: entry.candidate.artist,
+            ...(entry.candidate.album ? { album: entry.candidate.album } : {}),
+            track: { name: entry.candidate.name, artist: entry.candidate.artist },
+            streamUrl: proxied,
+            similarity: entry.similarity,
+            cover: musicdlSong.cover_url || musicdlSong.cover || "",
+            durationMs: candidateDurationMs(musicdlSong),
+            ...(track.role ? { role: track.role } : {}),
+            ...(track.reason ? { reason: track.reason } : {}),
+          },
+        };
+      }
     }
 
-    return {
-      ok: true,
-      candidate: buildVerifiedCandidate(entry, proxied, songId, track),
-    };
   }
 
   return { ok: false, failure: failure(classification, track, lastMessage) };
 }
 
-export async function verifyNcmCandidates(suggestions, options = {}) {
+export async function verifyMusicdlCandidates(suggestions, options = {}) {
   const list = Array.isArray(suggestions) ? suggestions : [];
   const verified = [];
   const failures = [];
   for (const suggestion of list) {
-    const result = await verifyNcmCandidate(suggestion, options);
+    const result = await verifyMusicdlCandidate(suggestion, options);
     if (result.ok) verified.push(result.candidate);
     else failures.push(result.failure);
   }

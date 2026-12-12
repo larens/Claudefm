@@ -14,7 +14,7 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 
 - `extension/`：Chrome 扩展与 Side Panel UI
 - `host/`：Native Messaging Host、安装脚本、平台配置模板
-- `services/`：后端服务（NeteaseCloudMusicApi 等）
+- `services/`：后端服务（MusicDL 搜索与音频代理等）
 - `docs/`：模板与设计文档
 
 ## 功能概览
@@ -43,11 +43,11 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 │ extension/background.js   │         │ 127.0.0.1:<random-port>/tts/   │
 └──────────┬─────────────────┘         └────────────────────────────────┘
            │
-           │ Fetch (cloudsearch + song/url)
+           │ Fetch (MusicDL search + audio proxy)
            ▼
-      http://localhost:3000/*             Claudefm data dir
+      http://localhost:3001/*             Claudefm data dir
       services/ncm-api/                  (music.md, list.md, cache/)
-      (NeteaseCloudMusicApi)
+      (MusicDL)
 
   文档转播客 URL 抓取优先级：
   1. 直接 HTTP fetch（静默，无弹窗）
@@ -87,19 +87,19 @@ node host/install.mjs --extensionId <ID>
 - 生成 `music.md`、`list.md`
 - 创建 `cache/`、`cache/tracks/`、`cache/covers/`、`cache/tts/`
 
-### 3. 启动音乐源（NeteaseCloudMusicApi）
+### 3. 启动音乐源（MusicDL）
 
-音乐播放依赖本地运行的 [NeteaseCloudMusicApi](https://github.com/Binaryify/NeteaseCloudMusicApi) 服务。项目已集成该服务，位于 `services/ncm-api/`。
+音乐播放依赖本地运行的 [MusicDL](https://github.com/larens/musicdl) 服务。项目已集成该服务，位于 `services/ncm-api/`。
 
 ```bash
-# 首次使用需安装依赖
-cd services/ncm-api && npm install
+# 首次使用需安装 MusicDL 依赖
+pip install musicdl
 
-# 启动服务
-npm start
+# 启动搜索与音频代理
+cd services/ncm-api && npm start
 ```
 
-服务默认运行在 `http://localhost:3000`。启动后无需额外配置，扩展会自动连接。
+服务默认运行在 `http://localhost:3001`。启动后无需额外配置，扩展会自动连接。
 
 ### 4. 配置 TTS（推荐语语音）
 
@@ -138,7 +138,7 @@ DJ 推荐语需要 TTS 服务转换为语音。配置好 MiMo TTS 后，推荐�
 | 我的头像 | 上传用户头像，显示在用户消息气泡旁 |
 | 收起侧边栏保留会话 | 关闭侧栏后是否保留对话历史 |
 | DJ 推荐自动播放 | 开启时 DJ 推荐直接播放；关闭时显示确认按钮，手动点击后才播放 |
-| 网易云 API 地址 | NeteaseCloudMusicApi 服务地址，默认 `http://localhost:3000` |
+| MusicDL 音源地址 | MusicDL 服务地址，默认 `http://localhost:3001` |
 | 本地 AI 工具 | 自动检测或手动选择本地 AI CLI 工具 |
 
 ## TTS 语音合成
@@ -177,7 +177,7 @@ DJ 推荐语通过 TTS（Text-to-Speech）转换为语音播放。Host 按以下
 
 ## 生成式音乐模式
 
-除了默认的网易云推荐，Claudefm 支持「生成式音乐模式」：由 MiniMax Music API 生成原创歌曲并缓存到本地，按心情/时间/氛围复用缓存或生成新歌。DJ 不再从网易云挑歌，而是为你「创作」歌曲。
+除了默认的 MusicDL 推荐，Claudefm 支持「生成式音乐模式」：由 MiniMax Music API 生成原创歌曲并缓存到本地，按心情/时间/氛围复用缓存或生成新歌。DJ 不再从普通音源挑歌，而是为你「创作」歌曲。
 
 ### 配置 MiniMax
 
@@ -209,7 +209,7 @@ DJ 推荐语通过 TTS（Text-to-Speech）转换为语音播放。Host 按以下
 
 ### 开启开关
 
-点击侧栏右上角齿轮打开设置面板，在「音乐模式」下打开「生成式音乐（AI 原创）」开关即可切换。关闭时回退为网易云推荐。偏好项保存为 `musicMode`（`generative` / `netease`）。
+点击侧栏右上角齿轮打开设置面板，在「音乐模式」下打开「生成式音乐（AI 原创）」开关即可切换。关闭时回退为 MusicDL 推荐。偏好项保存为 `musicMode`（`generative` / `musicdl`）。
 
 ### 音频缓存
 
@@ -299,21 +299,21 @@ node host/install.mjs --config host/install-linux.json
 - 或设置环境变量 `CLAUDE_BIN` 指向可执行文件绝对路径
 
 - 歌曲无法播放（音源问题）
-- 确认 NeteaseCloudMusicApi 服务已启动，默认地址 `http://localhost:3000`
-- 在设置面板中检查"网易云 API 地址"是否正确
-- 部分付费歌曲需要登录网易云账号才能获取播放链接；未登录时大部分免费歌曲可正常播放
+- 确认 MusicDL 服务已启动，默认地址 `http://localhost:3001`
+- 在设置面板中检查“MusicDL 音源地址”是否正确
+- MusicDL 仅提供其来源允许访问的完整音频；无法获取完整音频时会跳过该候选
 
 - 播放测试前的验证清单
-- 运行以下命令确认本地 NCM 服务可访问，且核心测试与改动均通过：
+- 运行以下命令确认本地 MusicDL 服务可访问，且核心测试与改动均通过：
 
 ```bash
-curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:3000/
+curl -sS -o /dev/null -w '%{http_code}\n' 'http://localhost:3001/search?keyword=test'
 node --test extension/recommendation-feedback.test.mjs
 node --test host/host-prompt.test.cjs
 git diff --check
 ```
 
-- HTTP 返回 `200` 表示本地 NCM 服务可访问；返回非 200 时，先执行 `npm start` 再开始播放测试。
+- HTTP 返回 `200` 表示本地 MusicDL 服务可访问；返回非 200 时，先执行 `npm start` 再开始播放测试。
 
 - DJ 推荐语没有声音
 - 确认 `tts-config.json` 中的 `api_key` 已填写

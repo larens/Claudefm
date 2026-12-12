@@ -67,9 +67,6 @@
     "已开启保留会话": "已开启保留会话",
     "已开启 DJ 推荐自动播放": "已开启 DJ 推荐自动播放",
     "已关闭 DJ 推荐自动播放，推荐时将显示确认按钮": "已关闭 DJ 推荐自动播放，推荐时将显示确认按钮",
-    "已开启生成式音乐（AI 原创）": "已开启生成式音乐（AI 原创）",
-    "已切换为网易云推荐": "已切换为网易云推荐",
-    "生成式音乐暂时不可用，已临时切换为网易云推荐": "生成式音乐暂时不可用，已临时切换为网易云推荐",
     "已切换为自动检测模式": "已切换为自动检测模式",
     "已切换为手动选择模式": "已切换为手动选择模式",
     "已保存工具选择": "已保存工具选择",
@@ -79,6 +76,7 @@
     "已切换为云端 AI 引擎": "已切换为云端 AI 引擎",
     "DJ 名称不能为空": "DJ 名称不能为空",
     "已保存 DJ 名称": "已保存 DJ 名称",
+    "已保存 MusicDL 音源地址：{0}": "已保存 MusicDL 音源地址：{0}",
     "保存失败：{0}": "保存失败：{0}",
     "头像已更新": "头像已更新",
     "头像处理失败": "头像处理失败",
@@ -109,9 +107,6 @@
     "保存": "保存",
     "收起侧边栏保留会话": "收起侧边栏保留会话",
     "DJ 推荐自动播放": "DJ 推荐自动播放",
-    "音乐模式": "音乐模式",
-    "生成式音乐（AI 原创）": "生成式音乐（AI 原创）",
-    "开启后由 MiniMax 生成原创歌曲，需在 minimax-config.json 配置 api_key；关闭则用网易云推荐。": "开启后由 MiniMax 生成原创歌曲，需在 minimax-config.json 配置 api_key；关闭则用网易云推荐。",
     "AI 引擎": "AI 引擎",
     "运行方式": "运行方式",
     "本地": "本地",
@@ -131,7 +126,7 @@
     "（{0}）": "（{0}）",
     "歌单推荐：\n{0}": "歌单推荐：\n{0}",
     "播放异常：{0}": "播放异常：{0}",
-    "音乐搜索服务不可用，请先启动 NCM API": "音乐搜索服务不可用，请先启动 NCM API",
+    "音乐搜索服务不可用，请先启动 MusicDL": "音乐搜索服务不可用，请先启动 MusicDL",
     "歌曲播放地址不可用，请稍后重试": "歌曲播放地址不可用，请稍后重试",
     "音频网络加载失败，请检查网络或播放地址": "音频网络加载失败，请检查网络或播放地址",
     "音频加载失败，已尝试切换下一首": "音频加载失败，已尝试切换下一首",
@@ -220,9 +215,6 @@
     "已开启保留会话": "Session persistence enabled",
     "已开启 DJ 推荐自动播放": "DJ auto-play enabled",
     "已关闭 DJ 推荐自动播放，推荐时将显示确认按钮": "DJ auto-play disabled, confirmation button will show",
-    "已开启生成式音乐（AI 原创）": "Generative music (AI original) enabled",
-    "已切换为网易云推荐": "Switched to NetEase Cloud recommendations",
-    "生成式音乐暂时不可用，已临时切换为网易云推荐": "Generative music is temporarily unavailable. Using NetEase Cloud recommendations instead.",
     "已切换为自动检测模式": "Switched to auto-detect mode",
     "已切换为手动选择模式": "Switched to manual selection mode",
     "已保存工具选择": "Tool selection saved",
@@ -232,6 +224,7 @@
     "已切换为云端 AI 引擎": "Switched to cloud AI engine",
     "DJ 名称不能为空": "DJ name cannot be empty",
     "已保存 DJ 名称": "DJ name saved",
+    "已保存 MusicDL 音源地址：{0}": "Saved MusicDL source URL: {0}",
     "保存失败：{0}": "Save failed: {0}",
     "头像已更新": "Avatar updated",
     "头像处理失败": "Avatar processing failed",
@@ -262,9 +255,6 @@
     "保存": "Save",
     "收起侧边栏保留会话": "Keep session when sidebar closes",
     "DJ 推荐自动播放": "DJ auto-play recommendations",
-    "音乐模式": "Music Mode",
-    "生成式音乐（AI 原创）": "Generative music (AI original)",
-    "开启后由 MiniMax 生成原创歌曲，需在 minimax-config.json 配置 api_key；关闭则用网易云推荐。": "When enabled, MiniMax generates original songs (set api_key in minimax-config.json). When off, NetEase Cloud recommendations are used.",
     "AI 引擎": "AI Engine",
     "运行方式": "Provider",
     "本地": "Local",
@@ -284,7 +274,7 @@
     "（{0}）": "({0})",
     "歌单推荐：\n{0}": "Playlist:\n{0}",
     "播放异常：{0}": "Playback error: {0}",
-    "音乐搜索服务不可用，请先启动 NCM API": "Music search unavailable. Start the NCM API first.",
+    "音乐搜索服务不可用，请先启动 MusicDL": "Music search unavailable. Start MusicDL first.",
     "歌曲播放地址不可用，请稍后重试": "No playable track URL is available. Please retry later.",
     "音频网络加载失败，请检查网络或播放地址": "Audio network loading failed. Check your network or track URL.",
     "音频加载失败，已尝试切换下一首": "Audio failed to load. Trying the next track.",
@@ -339,7 +329,7 @@
   function playbackFailureText(classification, canRetry) {
     switch (classification) {
       case "no-track":
-        return t("音乐搜索服务不可用，请先启动 NCM API");
+        return t("音乐搜索服务不可用，请先启动 MusicDL");
       case "no-url":
       case "url-http":
         return t("歌曲播放地址不可用，请稍后重试");

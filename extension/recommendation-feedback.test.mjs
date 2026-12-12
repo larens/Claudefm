@@ -8,34 +8,8 @@ import {
   buildProfileConstraints,
   buildRadioPolicy,
   buildRecommendationFeedback,
-  effectiveMusicMode,
   recordPlaybackFeedback,
 } from "./recommendation-feedback.js";
-
-test("keeps generative non-default during the recovery window", () => {
-  assert.equal(
-    effectiveMusicMode({
-      configuredMode: "generative",
-      lastGenerativeFailureAt: Date.now() - 1000,
-    }),
-    "netease"
-  );
-  assert.equal(
-    effectiveMusicMode({ configuredMode: "generative" }),
-    "generative"
-  );
-  assert.equal(
-    effectiveMusicMode({
-      configuredMode: "generative",
-      lastGenerativeFailureAt: Date.now() - 25 * 60 * 60 * 1000,
-    }),
-    "generative"
-  );
-  assert.equal(
-    effectiveMusicMode({ configuredMode: "netease" }),
-    "netease"
-  );
-});
 
 test("records completed and skipped playback feedback", () => {
   const completed = recordPlaybackFeedback(

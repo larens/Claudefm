@@ -795,7 +795,7 @@ readNativeMessageStream(async (msg) => {
       const schema = buildSchema();
       const djRaw = msg.djName ? String(msg.djName) : "Claudefm";
       const dj = djRaw.replace(/\r|\n/g, " ").trim().slice(0, 24) || "Claudefm";
-      const provider = msg.provider || "netease";
+      const provider = msg.provider || "musicdl";
       const profileSummary = msg.profileSummary ? String(msg.profileSummary) : "";
 
       const detection = detectLocalAiTools();

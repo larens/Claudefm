@@ -205,7 +205,7 @@ test("never repeats queue or recent-20 tracks unless explicitly liked", () => {
 
 test("preserves candidate fields and tolerates nested track shape", () => {
   const nested = {
-    provider: "netease",
+    provider: "musicdl",
     track: { name: "A1", artist: "Alpha" },
     streamUrl: "http://example.test/a.mp3",
     ncmId: 1,
@@ -220,7 +220,7 @@ test("preserves candidate fields and tolerates nested track shape", () => {
   });
 
   assert.equal(result.play.length, 1);
-  assert.equal(result.play[0].provider, "netease");
+  assert.equal(result.play[0].provider, "musicdl");
   assert.equal(result.play[0].track.name, "A1");
   assert.equal(result.play[0].track.artist, "Alpha");
   assert.equal(result.play[0].role, "familiar");

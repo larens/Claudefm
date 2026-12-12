@@ -1756,44 +1756,6 @@ function audioToDataUrl(audio) {
 
 let mediaServerPort = 0;
 let mediaServerStarting = null;
-let ncmServerStarting = null;
-
-function ensureNcmServer() {
-  if (ncmServerStarting) return ncmServerStarting;
-  ncmServerStarting = (async () => {
-    const port = 3000;
-    try {
-      const health = await fetch(`http://localhost:${port}/cloudsearch?keywords=test&limit=1`, {
-        signal: AbortSignal.timeout(2000),
-      });
-      if (health.ok) return port;
-    } catch {}
-
-    const entry = path.resolve(__dirname, "..", "services", "ncm-api", "start.cjs");
-    if (!fs.existsSync(entry)) return 0;
-    const child = spawn(process.execPath, [entry], {
-      cwd: path.dirname(entry),
-      stdio: "ignore",
-      detached: true,
-      env: buildExecEnv(),
-    });
-    child.unref();
-    for (let attempt = 0; attempt < 20; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      try {
-        const resp = await fetch(`http://localhost:${port}/cloudsearch?keywords=test&limit=1`, {
-          signal: AbortSignal.timeout(1000),
-        });
-        if (resp.ok) return port;
-      } catch {}
-    }
-    return 0;
-  })().catch(() => 0);
-  ncmServerStarting.finally(() => {
-    ncmServerStarting = null;
-  });
-  return ncmServerStarting;
-}
 
 function ensureMediaServer() {
   if (mediaServerPort) return Promise.resolve(mediaServerPort);
@@ -1967,10 +1929,12 @@ async function cacheTrackEntry(track, resolved) {
   if (!name || !artist) return { ok: false, error: "missing name/artist" };
   const streamUrl = resolved && resolved.streamUrl ? String(resolved.streamUrl).trim() : "";
   if (!streamUrl) return { ok: false, error: "missing streamUrl" };
+  if (!streamUrl.startsWith("http://localhost:3001/audio/proxy?")) {
+    return { ok: false, error: "only MusicDL stream URLs can be cached" };
+  }
 
   const cover = resolved && resolved.cover ? String(resolved.cover).trim() : "";
   const durationMs = resolved && resolved.durationMs ? Number(resolved.durationMs) : 0;
-  const provider = resolved && resolved.provider ? String(resolved.provider).trim() : "cached";
   const folders = ensureCacheFolders();
   const key = normalizeTrackKey(name, artist);
   const id = sha1Hex(key);
@@ -1986,7 +1950,7 @@ async function cacheTrackEntry(track, resolved) {
     artist,
     key,
     id,
-    provider,
+    provider: "musicdl",
     streamUrl,
     cover,
     durationMs: Number.isFinite(durationMs) ? Math.floor(durationMs) : 0,
@@ -2028,7 +1992,7 @@ function getCachedTrackEntry(track) {
     ok: true,
     hit: true,
     resolved: {
-      provider: meta.provider || "cached",
+      provider: meta.provider || "musicdl",
       track: { name: meta.name || "", artist: meta.artist || "" },
       streamUrl: meta.streamUrl || "",
       cover: coverDataUrl || meta.cover || "",
@@ -2111,6 +2075,49 @@ async function cleanupExpiredCache() {
   const folders = ensureCacheFolders();
   const indexPath = path.join(folders.base, "index.json");
   const index = safeJsonLoad(indexPath);
+  const entries = index && typeof index === "object" ? Object.entries(index) : [];
+  const validIds = new Set();
+  let cleaned = 0;
+
+  for (const [key, ref] of entries) {
+    const metaPath = ref?.metaPath || path.join(folders.tracks, `${ref?.id}.json`);
+    const meta = safeJsonLoad(metaPath);
+    const streamUrl = String(meta?.streamUrl || "").trim();
+    const valid = meta
+      && String(meta.provider || "") === "musicdl"
+      && streamUrl.startsWith("http://localhost:3001/audio/proxy?");
+    if (!valid) {
+      try { if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath); } catch {}
+      delete index[key];
+      cleaned++;
+      continue;
+    }
+    validIds.add(String(ref.id || ""));
+  }
+
+  try {
+    for (const file of fs.readdirSync(folders.tracks)) {
+      if (!file.endsWith(".json")) continue;
+      const id = file.replace(/\.json$/, "");
+      if (validIds.has(id)) continue;
+      try { fs.unlinkSync(path.join(folders.tracks, file)); } catch {}
+      cleaned++;
+    }
+    for (const file of fs.readdirSync(folders.covers)) {
+      const id = file.replace(/\.[^.]+$/, "");
+      if (validIds.has(id)) continue;
+      try { fs.unlinkSync(path.join(folders.covers, file)); } catch {}
+      cleaned++;
+    }
+    safeJsonWrite(indexPath, index);
+  } catch {}
+  return { ok: true, cleaned };
+}
+
+async function cleanupExpiredCacheLegacy() {
+  const folders = ensureCacheFolders();
+  const indexPath = path.join(folders.base, "index.json");
+  const index = safeJsonLoad(indexPath);
   if (!index || typeof index !== "object") return { ok: true, cleaned: 0 };
 
   const entries = Object.entries(index);
@@ -2123,6 +2130,8 @@ async function cleanupExpiredCache() {
     if (!meta) return true;
     const streamUrl = String(meta.streamUrl || "").trim();
     if (!streamUrl) return true;
+    if (String(meta.provider || "") !== "musicdl") return true;
+    if (!streamUrl.startsWith("http://localhost:3001/audio/proxy?")) return true;
 
     try {
       const url = new URL(streamUrl);
@@ -2929,9 +2938,6 @@ readNativeMessageStream(async (msg) => {
   try {
     if (!msg || typeof msg !== "object") return;
     const msgLang = msg.lang || "zh";
-    if (["chat", "nextBatch", "welcome", "tts", "resolveTrack", "cacheTrack", "cleanupExpiredCache"].includes(msg.type)) {
-      await ensureNcmServer();
-    }
     if (msg.type === "cacheTrack") {
       const track = msg.track && typeof msg.track === "object" ? msg.track : {};
       const resolved = msg.resolved && typeof msg.resolved === "object" ? msg.resolved : {};
@@ -3161,7 +3167,7 @@ readNativeMessageStream(async (msg) => {
       const profileSummary = msg.profileSummary ? String(msg.profileSummary) : "";
       const djRaw = msg.djName ?? "Claudefm";
       const dj = String(djRaw).replace(/\r|\n/g, " ").trim().slice(0, 24) || "Claudefm";
-      const provider = msg.provider || "netease";
+      const provider = msg.provider || "musicdl";
 
       const scene = await buildWelcomeScene(msg.latitude, msg.longitude, profileSummary, msgLang);
       const prompt = buildPrompt({
@@ -3204,7 +3210,7 @@ readNativeMessageStream(async (msg) => {
       const profileSummary = msg.profileSummary ? String(msg.profileSummary) : "";
       const djRaw = msg.djName ?? "Claudefm";
       const dj = String(djRaw).replace(/\r|\n/g, " ").trim().slice(0, 24) || "Claudefm";
-      const provider = msg.provider || "netease";
+      const provider = msg.provider || "musicdl";
       const likedTracks = Array.isArray(msg.likedTracks) ? msg.likedTracks : [];
       const dislikedTracks = Array.isArray(msg.dislikedTracks) ? msg.dislikedTracks : [];
       const recentTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
@@ -3589,4 +3595,6 @@ module.exports = {
   buildBoundedProfileText,
   buildProfileContextBlocks,
   playbackLearningLine,
+  cacheTrackEntry,
+  cleanupExpiredCache,
 };

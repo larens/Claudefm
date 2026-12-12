@@ -2,7 +2,6 @@ const MAX_FEEDBACK_ITEMS = 100;
 const MAX_RECENT_ITEMS = 100;
 const ARTIST_BLOCK_SCORE = -2;
 const DEFAULT_EXPLORE_RATIO = 0.3;
-const GENERATIVE_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const EXPLORE_RATIO_MIN = 0;
 const EXPLORE_RATIO_MAX = 0.5;
 const DISCOVER_SCENE_RATIO = 0.45;
@@ -11,15 +10,6 @@ const EXPLORE_SKIP_DELTA = -0.1;
 const EXPLORE_LIKE_DELTA = 0.1;
 const EXPLORE_DISLIKE_DELTA = -0.2;
 const RADIO_POLICY_ROLES = new Set(["familiar", "similar", "exploration", "closer"]);
-
-export function effectiveMusicMode({ configuredMode, lastGenerativeFailureAt } = {}) {
-  const mode = String(configuredMode || "netease");
-  if (mode !== "generative") return "netease";
-  const failedAt = Number(lastGenerativeFailureAt);
-  if (!Number.isFinite(failedAt) || failedAt <= 0) return "generative";
-  if (Date.now() - failedAt < GENERATIVE_RECOVERY_WINDOW_MS) return "netease";
-  return "generative";
-}
 
 function normalizeTrack(track) {
   if (!track || typeof track !== "object") return null;
