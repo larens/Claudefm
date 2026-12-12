@@ -118,6 +118,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            self._send_json({"ok": True, "service": "musicdl", "port": int(os.environ.get("MUSICDL_PORT", "3001"))})
+            return
         if parsed.path == "/audio/proxy":
             self._proxy_audio(parsed)
             return

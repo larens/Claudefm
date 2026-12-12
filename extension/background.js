@@ -26,6 +26,10 @@ const CANDIDATE_CLASSIFICATIONS = new Set(["no-track", "no-url", "url-http"]);
 
 const ports = new Set();
 const pendingLocationResolvers = new Map();
+const MUSICDL_HEALTH_URL = "http://127.0.0.1:3001/search?keyword=claudefm";
+const MUSICDL_HEALTH_TIMEOUT_MS = 3000;
+const MUSICDL_STARTUP_URL = "http://127.0.0.1:3001/health";
+let musicdlStartupRequested = false;
 
 let externalInterruptActive = false;
 let welcomeInFlight = false;
@@ -62,6 +66,26 @@ async function getPreferences() {
     musicdlApiBase: preferences?.musicdlApiBase ?? "http://localhost:3001",
     ...preferences,
   };
+}
+
+async function ensureMusicdlBackend() {
+  if (musicdlStartupRequested) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MUSICDL_HEALTH_TIMEOUT_MS);
+  try {
+    const response = await fetch(MUSICDL_HEALTH_URL, { signal: controller.signal });
+    if (response.ok) return;
+  } catch {} finally {
+    clearTimeout(timer);
+  }
+
+  musicdlStartupRequested = true;
+  try {
+    const response = await fetch(MUSICDL_STARTUP_URL, { method: "GET" });
+    if (!response.ok) console.warn("[ClaudeFM] MusicDL backend start request failed", response.status);
+  } catch (error) {
+    console.warn("[ClaudeFM] MusicDL backend start request failed", error);
+  }
 }
 
 async function getPlaybackFeedbackState() {
@@ -1149,6 +1173,7 @@ chrome.runtime.onConnect.addListener(async (port) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "ready") {
       if (msg.lang) currentLang = String(msg.lang);
+      void ensureMusicdlBackend();
       void ensureOffscreenDocument();
       try {
         port.postMessage({ type: "player.state", state: playerStateCache, reason: "connect" });

@@ -46,7 +46,7 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
            │ Fetch (MusicDL search + audio proxy)
            ▼
       http://localhost:3001/*             Claudefm data dir
-      services/ncm-api/                  (music.md, list.md, cache/)
+      services/musicdl/                 (musicdl_server.py)
       (MusicDL)
 
   文档转播客 URL 抓取优先级：
@@ -89,14 +89,14 @@ node host/install.mjs --extensionId <ID>
 
 ### 3. 启动音乐源（MusicDL）
 
-音乐播放依赖本地运行的 [MusicDL](https://github.com/larens/musicdl) 服务。项目已集成该服务，位于 `services/ncm-api/`。
+音乐播放依赖本地运行的 [MusicDL](https://github.com/larens/musicdl) 服务。项目已集成该服务，位于 `services/musicdl/`。
 
 ```bash
 # 首次使用需安装 MusicDL 依赖
 pip install musicdl
 
 # 启动搜索与音频代理
-cd services/ncm-api && npm start
+cd services/musicdl && python3 musicdl_server.py
 ```
 
 服务默认运行在 `http://localhost:3001`。启动后无需额外配置，扩展会自动连接。

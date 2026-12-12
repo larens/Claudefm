@@ -54,7 +54,7 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
            │ Fetch (MusicDL search + audio proxy)
            ▼
       http://localhost:3001/*             Claudefm data dir
-      services/ncm-api/                  (music.md, list.md, cache/)
+      services/musicdl/                 (musicdl_server.py)
       (MusicDL)
 
   Podcast URL fetch priority:
@@ -97,14 +97,14 @@ The installer will automatically:
 
 ### 3. Start Music Source (MusicDL)
 
-Music playback depends on a locally running [MusicDL](https://github.com/larens/musicdl) service. The project has integrated this service in `services/ncm-api/`.
+Music playback depends on a locally running [MusicDL](https://github.com/larens/musicdl) service. The project has integrated this service in `services/musicdl/`.
 
 ```bash
 # Install MusicDL dependencies (first time only)
 pip install musicdl
 
 # Start search and audio proxy
-cd services/ncm-api && npm start
+cd services/musicdl && python3 musicdl_server.py
 ```
 
 The service runs on `http://localhost:3001` by default. No additional configuration is needed — the extension connects automatically.
