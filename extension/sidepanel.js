@@ -67,8 +67,8 @@ const elSettingsDjNameInput = document.getElementById("settingsDjNameInput");
 const elSettingsDjNameSave = document.getElementById("settingsDjNameSave");
 const elSettingsKeepSession = document.getElementById("settingsKeepSession");
 const elSettingsAutoRecommend = document.getElementById("settingsAutoRecommend");
-const elSettingsNcmApiBase = document.getElementById("settingsNcmApiBase");
-const elSettingsNcmApiBaseSave = document.getElementById("settingsNcmApiBaseSave");
+const elSettingsMusicdlApiBase = document.getElementById("settingsMusicdlApiBase");
+const elSettingsMusicdlApiBaseSave = document.getElementById("settingsMusicdlApiBaseSave");
 
 const elSettingsDjAvatarPreview = document.getElementById("settingsDjAvatarPreview");
 const elSettingsDjAvatarFallback = document.getElementById("settingsDjAvatarFallback");
@@ -142,6 +142,7 @@ let userAvatarDataUrl = "";
 const SESSION_KEY = "sidepanelSessionV1";
 let keepSessionOnClose = true;
 let autoRecommendPlay = true;
+let welcomeSessionReady = false;
 let sessionMessages = [];
 let sessionSaveTimer = null;
 
@@ -360,7 +361,10 @@ function buildSegueItem(text, ttsAudioUrl) {
 
 async function requestTtsAudioUrl(text) {
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "tts", text: String(text || "").trim() });
+    const resp = await Promise.race([
+      chrome.runtime.sendMessage({ type: "tts", text: String(text || "").trim() }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 25000)),
+    ]);
     console.log("[ClaudeFM] requestTtsAudioUrl response:", JSON.stringify({ ok: resp?.ok, provider: resp?.provider, error: resp?.error, hasUrl: !!resp?.audioUrl }));
     if (resp?.ok && resp.audioUrl) return resp.audioUrl;
   } catch (e) {
@@ -371,7 +375,10 @@ async function requestTtsAudioUrl(text) {
 
 async function getPreferences() {
   const { preferences } = await chrome.storage.local.get("preferences");
-  return preferences ?? {};
+  return {
+    musicdlApiBase: preferences?.musicdlApiBase ?? "http://localhost:3001",
+    ...preferences,
+  };
 }
 
 async function patchPreferences(patch) {
@@ -898,6 +905,13 @@ function renderQueue() {
         if (next === 0) delete trackVotes[key];
         else trackVotes[key] = 1;
         await saveTrackVotes();
+        if (next === 1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: 1,
+            track: { name: t.name, artist: t.artist },
+          });
+        }
         renderQueue();
       });
 
@@ -914,6 +928,13 @@ function renderQueue() {
         if (next === 0) delete trackVotes[key];
         else trackVotes[key] = -1;
         await saveTrackVotes();
+        if (next === -1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: -1,
+            track: { name: t.name, artist: t.artist },
+          });
+        }
         renderQueue();
       });
 
@@ -991,6 +1012,33 @@ async function startNewSession() {
 function setSoulStatus(text) {
   if (!elSoulStatus) return;
   elSoulStatus.textContent = text ? String(text) : "";
+}
+
+function musicProfileText(profile) {
+  const value = profile && typeof profile === "object" ? profile : {};
+  const topArtists = Object.entries(value.artists || {})
+    .filter(([, score]) => Number(score) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]))
+    .slice(0, 8)
+    .map(([artist, score]) => `${artist} (${Math.round(Number(score) * 100)}%)`);
+  const genres = Object.entries(value.genres || {})
+    .filter(([, score]) => Number(score) > 0)
+    .slice(0, 8)
+    .map(([genre]) => genre);
+  const scene = String(value.scene || "relax");
+  const familiarity = Math.round(Number(value.familiarity || 0) * 100);
+  const discovery = Math.round(Number(value.discovery || 0) * 100);
+  const lines = [
+    `场景：${scene}`,
+    `熟悉度：${familiarity}% · 探索度：${discovery}%`,
+    `偏好歌手：${topArtists.join("、") || "暂无"}`,
+    `偏好流派：${genres.join("、") || "暂无"}`,
+  ];
+  const tempo = value.tempo || {};
+  if (Number(tempo.slow) || Number(tempo.medium) || Number(tempo.fast)) {
+    lines.push(`节奏：慢 ${Math.round(Number(tempo.slow || 0) * 100)}% · 中 ${Math.round(Number(tempo.medium || 0) * 100)}% · 快 ${Math.round(Number(tempo.fast || 0) * 100)}%`);
+  }
+  return lines.join("\n");
 }
 
 function setSettingsStatus(text) {
@@ -1158,14 +1206,24 @@ async function refreshCloudAiStatus() {
 async function refreshSoulFromFile() {
   setSoulStatus(__t("正在读取 music.md …"));
   try {
-    const resp = await chrome.runtime.sendMessage({ type: "readMemoryFile" });
+    const [resp, profileResp] = await Promise.all([
+      chrome.runtime.sendMessage({ type: "readMemoryFile" }),
+      chrome.runtime.sendMessage({ type: "getMusicProfile" }).catch(() => null),
+    ]);
     if (!resp?.ok) {
       setSoulStatus(__t("读取失败：{0}", {0: resp?.error || "unknown"}));
       if (elSoulContent) elSoulContent.textContent = __t("(空)");
       return;
     }
     const content = resp?.content ? String(resp.content) : "";
-    if (elSoulContent) elSoulContent.textContent = content && content.trim() ? content.trim() : __t("(空)");
+    const profile = profileResp?.profile && typeof profileResp.profile === "object"
+      ? profileResp.profile
+      : null;
+    const profileBlock = profile
+      ? `【用户画像 v${profile.version || 2}】\n${musicProfileText(profile)}`
+      : "";
+    const body = [profileBlock, content].filter((part) => part && part.trim()).join("\n\n");
+    if (elSoulContent) elSoulContent.textContent = body || __t("(空)");
     setSoulStatus(__t("已加载：{0}", {0: resp.path || "music.md"}));
   } catch (e) {
     const message = e?.message ? String(e.message) : String(e);
@@ -1488,6 +1546,13 @@ function renderHistoryList() {
           if (next === 0) delete trackVotes[key];
           else trackVotes[key] = 1;
           await saveTrackVotes();
+          if (next === 1) {
+            void chrome.runtime.sendMessage({
+              type: "trackVote",
+              vote: 1,
+              track: { name: t?.name, artist: t?.artist },
+            });
+          }
           renderHistoryList();
           renderQueue();
         });
@@ -1505,6 +1570,13 @@ function renderHistoryList() {
           if (next === 0) delete trackVotes[key];
           else trackVotes[key] = -1;
           await saveTrackVotes();
+        if (next === -1) {
+          void chrome.runtime.sendMessage({
+            type: "trackVote",
+            vote: -1,
+            track: { name: t?.name, artist: t?.artist },
+          });
+        }
           renderHistoryList();
           renderQueue();
         });
@@ -1851,12 +1923,17 @@ async function handleAssistantResult(result) {
       setHint(__t("播客正在播放，推荐已记录"));
       return;
     }
-    if (autoRecommendPlay) {
+  if (autoRecommendPlay && welcomeSessionReady) {
       setHint(__t("已推荐 {0} 首歌曲，正在开始播放", {0: result.play.length}));
       segueSpokenInQueue = 0;
       const nextItems = [];
       let ttsAudioUrl = "";
-      if (segueText) ttsAudioUrl = await requestTtsAudioUrl(segueText);
+    if (segueText) {
+      ttsAudioUrl = await Promise.race([
+        requestTtsAudioUrl(segueText),
+        new Promise((resolve) => setTimeout(() => resolve(""), 12000)),
+      ]);
+    }
       if (segueText) {
         nextItems.push(buildSegueItem(segueText, ttsAudioUrl));
         segueSpokenInQueue += 1;
@@ -1913,6 +1990,7 @@ port.onMessage.addListener(async (msg) => {
   }
   if (msg.type === "chatResult") {
     clearPendingAssistant();
+    if (msg.welcome && !welcomeSessionReady) return;
     await handleAssistantResult(msg.result);
     if (elSoulPanel && !elSoulPanel.hidden) {
       try {
@@ -1938,9 +2016,23 @@ port.onMessage.addListener(async (msg) => {
     return;
   }
   if (msg.type === "player.error") {
-    const message = msg.error ? String(msg.error) : __t("未知错误");
-    if (msg.context) setHint(`${msg.context}: ${message}`);
-    else setHint(__t("播放异常：{0}", {0: message}));
+    const context = String(msg.context || "");
+    const raw = msg.error ? String(msg.error) : __t("未知错误");
+    let message = __t("播放异常：{0}", {0: raw});
+    if (msg.classification && typeof window.__playbackFailureText === "function") {
+      message = window.__playbackFailureText(String(msg.classification), Boolean(msg.canRetry));
+    } else if (context === "resolveTrack") {
+      message = __t("音乐搜索服务不可用，请先启动 MusicDL");
+    } else if (context === "audio.load" || context === "audio") {
+      message = raw.includes("MEDIA_ERR_NETWORK")
+        ? __t("音频网络加载失败，请检查网络或播放地址")
+        : __t("音频加载失败，已尝试切换下一首");
+    } else if (context === "audio.play") {
+      message = __t("音频播放失败，请检查浏览器音频权限或网络");
+    } else if (context) {
+      message = `${context}: ${raw}`;
+    }
+    setHint(message);
     return;
   }
   if (msg.type === "docToPodcastProgress") {
@@ -2383,29 +2475,29 @@ if (elSettingsDjNameInput) {
   });
 }
 
-async function saveNcmApiBaseFromSettings() {
-  if (!elSettingsNcmApiBase) return;
-  const raw = String(elSettingsNcmApiBase.value || "").trim() || "http://localhost:3000";
+async function saveMusicdlApiBaseFromSettings() {
+  if (!elSettingsMusicdlApiBase) return;
+  const raw = String(elSettingsMusicdlApiBase.value || "").trim() || "http://localhost:3001";
   try {
-    await patchPreferences({ ncmApiBase: raw });
-    setHint(__t("已保存网易云 API 地址：{0}", {0: raw}));
+    await patchPreferences({ musicdlApiBase: raw });
+    setHint(__t("已保存 MusicDL 音源地址：{0}", {0: raw}));
   } catch (e) {
     const message = e?.message ? String(e.message) : String(e);
     setHint(__t("保存失败：{0}", {0: message}));
   }
 }
 
-if (elSettingsNcmApiBaseSave) {
-  elSettingsNcmApiBaseSave.addEventListener("click", async () => {
-    await saveNcmApiBaseFromSettings();
+if (elSettingsMusicdlApiBaseSave) {
+  elSettingsMusicdlApiBaseSave.addEventListener("click", async () => {
+    await saveMusicdlApiBaseFromSettings();
   });
 }
 
-if (elSettingsNcmApiBase) {
-  elSettingsNcmApiBase.addEventListener("keydown", async (e) => {
+if (elSettingsMusicdlApiBase) {
+  elSettingsMusicdlApiBase.addEventListener("keydown", async (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      await saveNcmApiBaseFromSettings();
+      await saveMusicdlApiBaseFromSettings();
     }
   });
 }
@@ -2507,8 +2599,9 @@ safePost({ type: "ready", lang: __lang });
   keepSessionOnClose = prefs.keepSessionOnClose !== false;
   if (elSettingsKeepSession) elSettingsKeepSession.checked = keepSessionOnClose;
   autoRecommendPlay = prefs.autoRecommendPlay !== false;
+  welcomeSessionReady = true;
   if (elSettingsAutoRecommend) elSettingsAutoRecommend.checked = autoRecommendPlay;
-  if (elSettingsNcmApiBase) elSettingsNcmApiBase.value = prefs.ncmApiBase || "http://localhost:3000";
+  if (elSettingsMusicdlApiBase) elSettingsMusicdlApiBase.value = prefs.musicdlApiBase || "http://localhost:3001";
   localAiToolMode = prefs.localAiToolMode || "auto";
   localAiToolId = prefs.localAiToolId || "";
   if (elAiToolModeAuto) elAiToolModeAuto.checked = localAiToolMode === "auto";

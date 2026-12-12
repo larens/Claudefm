@@ -14,7 +14,7 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
 
 - `extension/`: Chrome extension and Side Panel UI
 - `host/`: Native Messaging host, installer, and platform config templates
-- `services/`: backend services (NeteaseCloudMusicApi, etc.)
+- `services/`: backend services (MusicDL search and audio proxy, etc.)
 - `docs/`: templates and design notes
 
 ## Features
@@ -51,11 +51,11 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
 │ extension/background.js   │         │ 127.0.0.1:<random-port>/tts/   │
 └──────────┬─────────────────┘         └────────────────────────────────┘
            │
-           │ Fetch (cloudsearch + song/url)
+           │ Fetch (MusicDL search + audio proxy)
            ▼
-      http://localhost:3000/*             Claudefm data dir
+      http://localhost:3001/*             Claudefm data dir
       services/ncm-api/                  (music.md, list.md, cache/)
-      (NeteaseCloudMusicApi)
+      (MusicDL)
 
   Podcast URL fetch priority:
   1. Direct HTTP fetch (silent, no visible tab)
@@ -95,19 +95,19 @@ The installer will automatically:
 - Create `music.md` and `list.md`
 - Create `cache/`, `cache/tracks/`, `cache/covers/`, and `cache/tts/`
 
-### 3. Start Music Source (NeteaseCloudMusicApi)
+### 3. Start Music Source (MusicDL)
 
-Music playback depends on a locally running [NeteaseCloudMusicApi](https://github.com/Binaryify/NeteaseCloudMusicApi) service. The project has integrated this service in `services/ncm-api/`.
+Music playback depends on a locally running [MusicDL](https://github.com/larens/musicdl) service. The project has integrated this service in `services/ncm-api/`.
 
 ```bash
-# Install dependencies (first time only)
-cd services/ncm-api && npm install
+# Install MusicDL dependencies (first time only)
+pip install musicdl
 
-# Start the service
-npm start
+# Start search and audio proxy
+cd services/ncm-api && npm start
 ```
 
-The service runs on `http://localhost:3000` by default. No additional configuration is needed — the extension connects automatically.
+The service runs on `http://localhost:3001` by default. No additional configuration is needed — the extension connects automatically.
 
 ### 4. Configure TTS (DJ Voice)
 
@@ -146,7 +146,7 @@ Click the gear icon in the top-right corner of the side panel to open settings:
 | My Avatar | Upload your avatar, shown beside your messages |
 | Keep session on close | Preserve chat history when side panel is closed |
 | DJ auto-play | When ON, DJ recommendations play immediately; when OFF, shows confirm buttons before playing |
-| NCM API Base URL | NeteaseCloudMusicApi service address, defaults to `http://localhost:3000` |
+| MusicDL Source URL | MusicDL service address, defaults to `http://localhost:3001` |
 | Local AI Tool | Auto-detect or manually select a local AI CLI tool |
 
 ## TTS Voice Synthesis
@@ -262,9 +262,9 @@ Typical contents:
 - Or set `CLAUDE_BIN` to the absolute executable path
 
 - Songs won't play (music source issue)
-- Confirm NeteaseCloudMusicApi is running, default address `http://localhost:3000`
-- Check "NCM API Base URL" in settings matches your service address
-- Some premium songs require a NetEase Cloud Music account to get playback URLs; most free songs work without login
+- Confirm MusicDL is running at `http://localhost:3001`
+- Check "MusicDL Source URL" in settings
+- MusicDL only serves complete audio allowed by its sources; unavailable candidates are skipped
 
 - DJ recommendation speech has no sound
 - Confirm `api_key` is set in `tts-config.json`

@@ -30,34 +30,34 @@ function scoreResolvedTrack(query, candidate) {
 async function resolveTrack(track) {
   const name = String(track?.name || track?.query || "").trim();
   const artist = String(track?.artist || "").trim();
-  console.log("[ncm adapter] resolveTrack", { name, artist });
+  console.log("[musicdl adapter] resolveTrack", { name, artist });
   if (!name) return null;
 
   try {
     const { preferences } = await chrome.storage.local.get("preferences");
-    const ncmBase = (preferences?.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
+    const musicdlBase = String(preferences?.musicdlApiBase || "http://localhost:3001").replace(/\/+$/, "");
 
     const query = [name, artist].filter(Boolean).join(" ");
-    const searchUrl = `${ncmBase}/cloudsearch?keywords=${encodeURIComponent(query)}&limit=10&type=1`;
-    console.log("[ncm adapter] search URL", searchUrl);
+    const searchUrl = `${musicdlBase}/search?keyword=${encodeURIComponent(query)}`;
+    console.log("[musicdl adapter] search URL", searchUrl);
 
     const resp = await fetch(searchUrl);
-    if (!resp.ok) { console.log("[ncm adapter] search failed", resp.status); return null; }
+    if (!resp.ok) { console.log("[musicdl adapter] search failed", resp.status); return null; }
     const data = await resp.json();
-    const songs = data?.result?.songs;
-    if (!songs?.length) { console.log("[ncm adapter] no results"); return null; }
+    const songs = Array.isArray(data?.results) ? data.results : [];
+    if (!songs?.length) { console.log("[musicdl adapter] no results"); return null; }
 
     let bestResult = null;
     let bestScore = -1;
-    let bestSongId = null;
+    let bestStreamUrl = null;
 
     for (const s of songs) {
-      const candidateName = s.name || "";
-      const candidateArtist = (s.ar || []).map((a) => a.name).join(", ");
+      const candidateName = s.song_name || s.name || "";
+      const candidateArtist = s.singers || s.artist || "";
       const candidate = { name: candidateName, artist: candidateArtist };
       const score = scoreResolvedTrack({ name, artist }, candidate);
-      console.log("[ncm adapter] match", {
-        ncmId: s.id,
+      console.log("[musicdl adapter] match", {
+        source: s.source,
         score,
         resolvedName: candidateName,
         resolvedArtist: candidateArtist,
@@ -65,30 +65,23 @@ async function resolveTrack(track) {
 
       if (score > bestScore) {
         bestScore = score;
-        bestSongId = s.id;
+        bestStreamUrl = s.streamUrl || "";
         bestResult = {
-          provider: "netease",
+          provider: String(s.source || "musicdl").replace(/MusicClient$/, "").toLowerCase(),
           track: candidate,
-          durationMs: s.dt || 0,
-          cover: s.al?.picUrl || "",
+          durationMs: Number(s.duration_s) > 0 ? Math.round(Number(s.duration_s) * 1000) : 0,
+          cover: s.cover_url || s.cover || "",
         };
       }
 
       if (score >= 18) break;
     }
 
-    if (!bestSongId) return null;
-
-    const urlResp = await fetch(`${ncmBase}/song/url?id=${bestSongId}`);
-    if (!urlResp.ok) { console.log("[ncm adapter] song url failed", urlResp.status); return null; }
-    const urlData = await urlResp.json();
-    const songUrl = urlData?.data?.[0]?.url;
-    if (!songUrl) { console.warn("[ncm adapter] song url empty (may need login)", { bestSongId }); return null; }
-
-    bestResult.streamUrl = songUrl;
+    if (!bestStreamUrl || !bestResult) return null;
+    bestResult.streamUrl = `${musicdlBase}/audio/proxy?url=${encodeURIComponent(bestStreamUrl)}`;
     return bestResult;
   } catch (e) {
-    console.error("[ncm adapter] error", e);
+    console.error("[musicdl adapter] error", e);
     return null;
   }
 }
@@ -99,7 +92,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   resolveTrack(msg.track)
     .then((result) => sendResponse(result ?? null))
     .catch((error) => {
-      console.error("[ncm adapter] message resolve failed", error);
+      console.error("[musicdl adapter] message resolve failed", error);
       sendResponse(null);
     });
 

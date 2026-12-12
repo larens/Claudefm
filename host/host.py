@@ -1082,9 +1082,10 @@ def cache_track_entry(track, resolved):
     stream_url = str(resolved.get("streamUrl", "") if isinstance(resolved, dict) else "").strip()
     cover = str(resolved.get("cover", "") if isinstance(resolved, dict) else "").strip()
     duration_ms = resolved.get("durationMs", 0) if isinstance(resolved, dict) else 0
-    provider = str(resolved.get("provider", "") if isinstance(resolved, dict) else "").strip()
     if not stream_url:
         return {"ok": False, "error": "missing streamUrl"}
+    if not stream_url.startswith("http://localhost:3001/audio/proxy?"):
+        return {"ok": False, "error": "only MusicDL stream URLs can be cached"}
 
     folders = ensure_cache_folders()
     key = normalize_track_key(name, artist)
@@ -1101,7 +1102,7 @@ def cache_track_entry(track, resolved):
         "artist": artist,
         "key": key,
         "id": hid,
-        "provider": provider or "cached",
+        "provider": "musicdl",
         "streamUrl": stream_url,
         "cover": cover,
         "durationMs": int(duration_ms) if isinstance(duration_ms, (int, float)) else 0,
@@ -1155,7 +1156,7 @@ def get_cached_track_entry(track):
     if cover_path:
         cover_data_url = file_to_data_url(cover_path, str(meta.get("coverContentType", "") or ""))
     resolved = {
-        "provider": meta.get("provider", "cached"),
+        "provider": meta.get("provider", "musicdl"),
         "track": {"name": meta.get("name", ""), "artist": meta.get("artist", "")},
         "streamUrl": meta.get("streamUrl", ""),
         "cover": cover_data_url or meta.get("cover", ""),

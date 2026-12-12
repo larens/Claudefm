@@ -76,6 +76,7 @@
     "已切换为云端 AI 引擎": "已切换为云端 AI 引擎",
     "DJ 名称不能为空": "DJ 名称不能为空",
     "已保存 DJ 名称": "已保存 DJ 名称",
+    "已保存 MusicDL 音源地址：{0}": "已保存 MusicDL 音源地址：{0}",
     "保存失败：{0}": "保存失败：{0}",
     "头像已更新": "头像已更新",
     "头像处理失败": "头像处理失败",
@@ -125,6 +126,11 @@
     "（{0}）": "（{0}）",
     "歌单推荐：\n{0}": "歌单推荐：\n{0}",
     "播放异常：{0}": "播放异常：{0}",
+    "音乐搜索服务不可用，请先启动 MusicDL": "音乐搜索服务不可用，请先启动 MusicDL",
+    "歌曲播放地址不可用，请稍后重试": "歌曲播放地址不可用，请稍后重试",
+    "音频网络加载失败，请检查网络或播放地址": "音频网络加载失败，请检查网络或播放地址",
+    "音频加载失败，已尝试切换下一首": "音频加载失败，已尝试切换下一首",
+    "音频播放失败，请检查浏览器音频权限或网络": "音频播放失败，请检查浏览器音频权限或网络",
     "发生错误：{0}": "发生错误：{0}",
     "Host 无响应": "Host 无响应",
     "Host 响应超时，请稍后再试": "Host 响应超时，请稍后再试",
@@ -218,6 +224,7 @@
     "已切换为云端 AI 引擎": "Switched to cloud AI engine",
     "DJ 名称不能为空": "DJ name cannot be empty",
     "已保存 DJ 名称": "DJ name saved",
+    "已保存 MusicDL 音源地址：{0}": "Saved MusicDL source URL: {0}",
     "保存失败：{0}": "Save failed: {0}",
     "头像已更新": "Avatar updated",
     "头像处理失败": "Avatar processing failed",
@@ -267,6 +274,11 @@
     "（{0}）": "({0})",
     "歌单推荐：\n{0}": "Playlist:\n{0}",
     "播放异常：{0}": "Playback error: {0}",
+    "音乐搜索服务不可用，请先启动 MusicDL": "Music search unavailable. Start MusicDL first.",
+    "歌曲播放地址不可用，请稍后重试": "No playable track URL is available. Please retry later.",
+    "音频网络加载失败，请检查网络或播放地址": "Audio network loading failed. Check your network or track URL.",
+    "音频加载失败，已尝试切换下一首": "Audio failed to load. Trying the next track.",
+    "音频播放失败，请检查浏览器音频权限或网络": "Audio playback failed. Check browser audio permissions and network access.",
     "发生错误：{0}": "Error: {0}",
     "Host 无响应": "Host not responding",
     "Host 响应超时，请稍后再试": "Host response timeout, please try again later",
@@ -314,9 +326,30 @@
     });
   }
 
+  function playbackFailureText(classification, canRetry) {
+    switch (classification) {
+      case "no-track":
+        return t("音乐搜索服务不可用，请先启动 MusicDL");
+      case "no-url":
+      case "url-http":
+        return t("歌曲播放地址不可用，请稍后重试");
+      case "audio-load":
+        return canRetry
+          ? t("音频网络加载失败，请检查网络或播放地址")
+          : t("音频加载失败，已尝试切换下一首");
+      case "audio-decode":
+        return t("音频加载失败，已尝试切换下一首");
+      case "audio-other":
+        return t("音频播放失败，请检查浏览器音频权限或网络");
+      default:
+        return t("播放异常：{0}", { 0: String(classification || t("未知错误")) });
+    }
+  }
+
   window.__lang = lang;
   window.__t = t;
   window.__applyHtmlI18n = applyHtmlI18n;
+  window.__playbackFailureText = playbackFailureText;
 
   if (lang === "en") {
     document.documentElement.setAttribute("lang", "en");

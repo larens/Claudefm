@@ -1,5 +1,28 @@
+import {
+  applyRecommendationFilter,
+  buildArtistAffinity,
+  buildFeedbackSummary,
+  buildRadioPolicy,
+  buildRecommendationFeedback,
+  recordPlaybackFeedback,
+} from "./recommendation-feedback.js";
+import { classifyPlaybackFailure, redactPlayerErrorPayload } from "./playback-diagnostics.js";
+import { buildMusicProfile } from "./music-profile.js";
+import { verifyMusicdlCandidates } from "./musicdl-candidate.js";
+import { buildRadioBatch } from "./radio-batch.js";
+
 const HOST_NAME = "com.claudefm.host";
 const MEMORY_TEMPLATE_PATH = "";
+const PLAYBACK_FEEDBACK_KEY = "playbackFeedbackV1";
+const PLAYBACK_DIAGNOSTICS_KEY = "playbackDiagnosticsV1";
+const RADIO_POLICY_KEY = "radioPolicyV1";
+const MUSIC_PROFILE_KEY = "musicProfileV2";
+const MUSIC_PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MUSICDL_API_BASE = "http://localhost:3001";
+const MUSICDL_RESOLVE_TIMEOUT_MS = 15000;
+const MAX_FEEDBACK_STATE_SIZE = 200;
+const MAX_PLAYBACK_DIAGNOSTICS = 100;
+const CANDIDATE_CLASSIFICATIONS = new Set(["no-track", "no-url", "url-http"]);
 
 const ports = new Set();
 const pendingLocationResolvers = new Map();
@@ -8,7 +31,9 @@ let externalInterruptActive = false;
 let welcomeInFlight = false;
 let autoRecommendDone = false;
 let welcomeGeneration = 0;
+let welcomeGenerationForInFlight = 0;
 let currentLang = "zh";
+let musicProfileCache = null;
 
 function bgT(zh, en) {
   return currentLang === "en" ? en : zh;
@@ -34,8 +59,179 @@ async function getPreferences() {
   const { preferences } = await chrome.storage.local.get("preferences");
   return {
     interruptAware: preferences?.interruptAware ?? true,
+    musicdlApiBase: preferences?.musicdlApiBase ?? "http://localhost:3001",
     ...preferences,
   };
+}
+
+async function getPlaybackFeedbackState() {
+  const stored = await chrome.storage.local.get(PLAYBACK_FEEDBACK_KEY);
+  const state = stored?.[PLAYBACK_FEEDBACK_KEY];
+  return state && typeof state === "object" ? state : { completed: [], skipped: [], recent: [] };
+}
+
+async function savePlaybackFeedbackState(state) {
+  const next = {
+    completed: Array.isArray(state?.completed) ? state.completed.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+    skipped: Array.isArray(state?.skipped) ? state.skipped.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+    recent: Array.isArray(state?.recent) ? state.recent.slice(-MAX_FEEDBACK_STATE_SIZE) : [],
+  };
+  await chrome.storage.local.set({ [PLAYBACK_FEEDBACK_KEY]: next });
+  return next;
+}
+
+async function getPlaybackDiagnosticsState() {
+  const stored = await chrome.storage.local.get(PLAYBACK_DIAGNOSTICS_KEY);
+  const state = stored?.[PLAYBACK_DIAGNOSTICS_KEY];
+  return Array.isArray(state) ? state : [];
+}
+
+async function savePlaybackDiagnosticsState(state) {
+  const next = Array.isArray(state) ? state.slice(-MAX_PLAYBACK_DIAGNOSTICS) : [];
+  await chrome.storage.local.set({ [PLAYBACK_DIAGNOSTICS_KEY]: next });
+  return next;
+}
+
+async function getRadioPolicy() {
+  const stored = await chrome.storage.local.get(RADIO_POLICY_KEY);
+  const policy = stored?.[RADIO_POLICY_KEY];
+  return policy && typeof policy === "object" ? policy : null;
+}
+
+async function saveRadioPolicy(policy) {
+  await chrome.storage.local.set({ [RADIO_POLICY_KEY]: policy });
+  return policy;
+}
+
+async function updateRadioPolicy(event, { scene = "relax" } = {}) {
+  const previous = await getRadioPolicy();
+  const policy = buildRadioPolicy({ previous, event, scene });
+  await saveRadioPolicy(policy);
+  return policy;
+}
+
+function sceneForHour(hour = new Date().getHours()) {
+  if (hour >= 5 && hour < 9) return "morning";
+  if (hour >= 9 && hour < 11) return "work";
+  if (hour >= 11 && hour < 13) return "relax";
+  if (hour >= 13 && hour < 18) return "work";
+  if (hour >= 18 && hour < 20) return "commute";
+  if (hour >= 20 && hour < 23) return "relax";
+  return "night";
+}
+
+function hashProfileInputs(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index++) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String(hash >>> 0);
+}
+
+function musicdlApiBase(prefs) {
+  return String(prefs?.musicdlApiBase || DEFAULT_MUSICDL_API_BASE).replace(/\/+$/, "");
+}
+
+async function getMusicProfile({ votes = {}, feedbackState = {}, profileSummary = "", scene = "relax" } = {}) {
+  const memoryResp = await readMemoryFile();
+  const listResp = await readListFile();
+  const memoryContent = memoryResp?.ok ? String(memoryResp.content || "") : "";
+  const listContent = listResp?.ok ? String(listResp.content || "") : "";
+
+  const canonical = JSON.stringify({
+    memoryContent,
+    listContent,
+    votes,
+    feedbackState,
+    profileSummary: String(profileSummary || ""),
+    scene,
+  });
+  const hash = hashProfileInputs(canonical);
+
+  if (
+    musicProfileCache &&
+    musicProfileCache.hash === hash &&
+    musicProfileCache.profile &&
+    Date.now() - musicProfileCache.profile.updatedAt < MUSIC_PROFILE_TTL_MS
+  ) {
+    return musicProfileCache.profile;
+  }
+
+  const stored = await chrome.storage.local.get(MUSIC_PROFILE_KEY);
+  const cached = stored?.[MUSIC_PROFILE_KEY];
+  const profile = buildMusicProfile({
+    votes,
+    feedback: {
+      completedTracks: Array.isArray(feedbackState.completed) ? feedbackState.completed : [],
+      skippedTracks: Array.isArray(feedbackState.skipped) ? feedbackState.skipped : [],
+      recentTracks: Array.isArray(feedbackState.recent) ? feedbackState.recent : [],
+    },
+    memoryContent,
+    listContent,
+    profileSummary,
+    scene,
+    previous: cached && cached.version === 2 ? cached : undefined,
+  });
+  await chrome.storage.local.set({ [MUSIC_PROFILE_KEY]: profile });
+  broadcast({ type: "musicProfileUpdated", profile });
+  musicProfileCache = { hash, profile };
+  return profile;
+}
+
+async function buildRecommendationInputs(votes = {}) {
+  const state = await getPlaybackFeedbackState();
+  const feedback = buildRecommendationFeedback(state, votes);
+  return {
+    ...feedback,
+    feedbackSummary: buildFeedbackSummary({
+      ...feedback,
+      recentCompletedTracks: [
+        ...feedback.recentCompletedTracks,
+        ...feedback.likedTracks,
+      ],
+      recentSkippedTracks: [
+        ...feedback.recentSkippedTracks,
+        ...feedback.dislikedTracks,
+      ],
+    }),
+  };
+}
+
+function recommendationFilterOptions(votes, feedback, extra = {}) {
+  return {
+    votes,
+    recentTracks: feedback.recentTracks,
+    completedTracks: feedback.recentCompletedTracks,
+    skippedTracks: feedback.recentSkippedTracks,
+    likedTracks: feedback.likedTracks,
+    dislikedTracks: feedback.dislikedTracks,
+    musicProfileV2: extra.musicProfileV2 ?? null,
+    exploreRatio: extra.exploreRatio,
+    ...extra,
+  };
+}
+
+function buildRadioBatchForQueue(
+  filtered,
+  { musicProfileV2, feedback, queue = [], exploreRatio, lang = currentLang } = {}
+) {
+  const affinity = buildArtistAffinity({
+    completedTracks: feedback.recentCompletedTracks,
+    skippedTracks: feedback.recentSkippedTracks,
+    likedTracks: feedback.likedTracks,
+    dislikedTracks: feedback.dislikedTracks,
+  });
+  return buildRadioBatch({
+    candidates: filtered,
+    musicProfileV2,
+    queue,
+    recentTracks: feedback.recentTracks,
+    exploreRatio,
+    rejectedArtists: [...affinity.rejectedArtists],
+    likedTracks: feedback.likedTracks,
+    lang,
+  });
 }
 
 function formatLocalDateKey(date = new Date()) {
@@ -211,81 +407,55 @@ function scoreResolvedTrack(query, candidate) {
   return score;
 }
 
-async function resolveTrackViaFetch(track) {
-  const { name, artist } = normalizeTrackQuery(track);
-  const query = [name, artist].filter(Boolean).join(" ");
-  if (!query) return null;
-
-  const prefs = await getPreferences();
-  const ncmBase = (prefs.ncmApiBase || "http://localhost:3000").replace(/\/+$/, "");
-
+async function resolveTrackViaMusicdl(track, prefs) {
+  const query = normalizeTrackQuery(track);
+  if (!query.name || !query.artist) return null;
+  const musicdlBase = musicdlApiBase(prefs);
+  const keywords = [query.name, query.artist].filter(Boolean).join(" ");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), MUSICDL_RESOLVE_TIMEOUT_MS);
   try {
-    const searchUrl = `${ncmBase}/cloudsearch?keywords=${encodeURIComponent(query)}&limit=10&type=1`;
-    console.log("[background] resolveTrackViaFetch NCM search", { name, artist });
-
-    const resp = await fetch(searchUrl);
-    if (!resp.ok) {
-      console.warn("[background] NCM search failed", resp.status, { name, artist });
-      return null;
-    }
-
-    const data = await resp.json();
-    const songs = data?.result?.songs;
-    if (!songs?.length) {
-      console.warn("[background] NCM no results", { name, artist });
-      return null;
-    }
-
-    let bestResult = null;
-    let bestScore = -1;
-    let bestSongId = null;
-
-    for (const s of songs) {
-      const candidateName = s.name || "";
-      const candidateArtist = (s.ar || []).map((a) => a.name).join(", ");
-      const candidate = { name: candidateName, artist: candidateArtist };
-      const score = scoreResolvedTrack({ name, artist }, candidate);
-      console.log("[background] resolveTrackViaFetch NCM match", {
-        ncmId: s.id,
-        score,
-        resolvedName: candidateName,
-        resolvedArtist: candidateArtist,
-      });
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestSongId = s.id;
-        bestResult = {
-          provider: "netease",
-          track: candidate,
-          durationMs: s.dt || 0,
-          cover: s.al?.picUrl || "",
+    const response = await fetch(`${musicdlBase}/search?keyword=${encodeURIComponent(keywords)}`, {
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const songs = Array.isArray(data?.results) ? data.results : [];
+    const candidates = songs
+      .map((song) => {
+        const candidateName = String(song?.song_name || song?.name || "").trim();
+        const candidateArtist = String(song?.singers || song?.artist || "").trim();
+        const candidateAlbum = String(song?.album || song?.al?.name || "").trim();
+        const score = scoreResolvedTrack(query, { name: candidateName, artist: candidateArtist });
+        return {
+          song,
+          candidate: { name: candidateName, artist: candidateArtist, album: candidateAlbum },
+          score,
         };
-      }
-
-      if (score >= 18) break;
+      })
+      .filter((entry) => entry.song?.streamUrl && entry.candidate.name && entry.score >= 10)
+      .sort((a, b) => (b.score - a.score) || (Number(b.song.duration_s) - Number(a.song.duration_s)));
+    for (const entry of candidates) {
+      const streamUrl = `${musicdlBase}/audio/proxy?url=${encodeURIComponent(entry.song.streamUrl)}`;
+      if (!(await validateStreamUrl(streamUrl))) continue;
+      const durationSeconds = Number(entry.song.duration_s);
+      return {
+        provider: String(entry.song.source || "musicdl").replace(/MusicClient$/, "").toLowerCase(),
+        track: { name: entry.candidate.name, artist: entry.candidate.artist },
+        streamUrl,
+        cover: entry.song.cover_url || entry.song.cover || "",
+        durationMs: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.round(durationSeconds * 1000) : 0,
+        similarity: scoreResolvedTrack(query, entry.candidate),
+      };
     }
-
-    if (!bestSongId) return null;
-
-    const urlResp = await fetch(`${ncmBase}/song/url?id=${bestSongId}`);
-    if (!urlResp.ok) {
-      console.warn("[background] NCM song url failed", urlResp.status);
-      return null;
-    }
-    const urlData = await urlResp.json();
-    const songUrl = urlData?.data?.[0]?.url;
-    if (!songUrl) {
-      console.warn("[background] NCM song url empty (may need login)", { bestSongId });
-      return null;
-    }
-
-    bestResult.streamUrl = songUrl;
-    return bestResult;
   } catch (error) {
-    console.error("[background] resolveTrackViaFetch error", error, { name, artist });
-    return null;
+    if (error?.name !== "AbortError") {
+      console.warn("[background] MusicDL resolve failed", error, { name: query.name, artist: query.artist, base: musicdlBase });
+    }
+  } finally {
+    clearTimeout(timer);
   }
+  return null;
 }
 
 function demoStreamUrl(track) {
@@ -296,20 +466,30 @@ async function validateStreamUrl(url) {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
-    const resp = await fetch(url, { method: "HEAD", signal: controller.signal });
+    const resp = await fetch(url, {
+      headers: { Range: "bytes=0-31" },
+      signal: controller.signal,
+    });
     clearTimeout(timer);
-    return resp.ok;
+    const contentType = String(resp.headers.get("content-type") || "").toLowerCase();
+    const validType = contentType.includes("audio") || contentType.includes("octet-stream");
+    const validStatus = resp.status === 200 || resp.status === 206;
+    await resp.body?.cancel();
+    return validStatus && validType;
   } catch {
     return false;
   }
 }
 
-async function resolveTrackWithFallback(track) {
+async function resolveTrack(track) {
+  const query = normalizeTrackQuery(track);
+  const prefs = await getPreferences();
   try {
-    const query = normalizeTrackQuery(track);
     if (query?.name && query?.artist) {
       const cached = await sendNativeWithTimeout({ type: "getCachedTrack", track: query }, 900);
-      if (cached?.ok && cached?.hit && cached?.resolved?.streamUrl) {
+      const cachedStreamUrl = String(cached?.resolved?.streamUrl || "");
+      const cachedIsMusicdl = cachedStreamUrl.startsWith(`${musicdlApiBase(prefs)}/audio/proxy?`);
+      if (cached?.ok && cached?.hit && cachedStreamUrl && cachedIsMusicdl) {
         const valid = await validateStreamUrl(cached.resolved.streamUrl);
         if (valid) return cached.resolved;
         console.log("[background] cached streamUrl expired, re-resolving:", query.name);
@@ -322,15 +502,10 @@ async function resolveTrackWithFallback(track) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 800));
 
-    const directResult = await resolveTrackViaFetch(track);
-    if (directResult?.streamUrl) {
-      try {
-        const query = normalizeTrackQuery(track);
-        if (query?.name && query?.artist) {
-          void sendNativeWithTimeout({ type: "cacheTrack", track: query, resolved: directResult }, 1200);
-        }
-      } catch {}
-      return directResult;
+    const musicdlResult = await resolveTrackViaMusicdl(track, prefs);
+    if (musicdlResult?.streamUrl) {
+      void sendNativeWithTimeout({ type: "cacheTrack", track: query, resolved: musicdlResult }, 1200);
+      return musicdlResult;
     }
   }
 
@@ -349,19 +524,164 @@ async function warmCacheTracks(tracks) {
   for (const t of cleaned) {
     try {
       const cached = await sendNativeWithTimeout({ type: "getCachedTrack", track: t }, 600);
-      if (cached?.ok && cached?.hit && cached?.resolved?.streamUrl) {
+      const cachedStreamUrl = String(cached?.resolved?.streamUrl || "");
+      const cachedIsMusicdl = cachedStreamUrl.startsWith("http://localhost:3001/audio/proxy?");
+      if (cached?.ok && cached?.hit && cachedStreamUrl && cachedIsMusicdl) {
         const valid = await validateStreamUrl(cached.resolved.streamUrl);
         if (valid) continue;
         void sendNativeWithTimeout({ type: "invalidateCache", track: t }, 600);
       }
-      const resolved = await Promise.race([
-        resolveTrackViaFetch(t),
-        new Promise((resolve) => setTimeout(() => resolve(null), 6500)),
-      ]);
-      if (resolved?.streamUrl) {
-        void sendNativeWithTimeout({ type: "cacheTrack", track: t, resolved }, 1200);
+      const musicdlResolved = await resolveTrackViaMusicdl(t, await getPreferences());
+      if (musicdlResolved?.streamUrl) {
+        void sendNativeWithTimeout({ type: "cacheTrack", track: t, resolved: musicdlResolved }, 1200);
+        continue;
       }
     } catch {}
+  }
+}
+
+async function verifyAndFilterMusicdlPlay(
+  suggestions,
+  {
+    prefs,
+    votes,
+    feedback,
+    filterExtra = {},
+    musicProfileV2 = null,
+    exploreRatio,
+    retry,
+  } = {}
+) {
+  let { verified, failures } = await verifyMusicdlCandidates(suggestions, {
+    musicdlApiBase: musicdlApiBase(prefs),
+  });
+  if (verified.length === 0 && typeof retry === "function") {
+    const retried = await retry();
+    if (Array.isArray(retried) && retried.length) {
+      const second = await verifyMusicdlCandidates(retried, {
+        musicdlApiBase: musicdlApiBase(prefs),
+      });
+      verified = second.verified;
+      failures = [...failures, ...second.failures];
+    }
+  }
+  if (verified.length === 0) {
+    await recordCandidateDiagnostics(failures);
+    return { ok: false, play: [], error: "no-playable-tracks" };
+  }
+  void cacheVerifiedCandidates(verified, prefs);
+  try {
+    const play = applyRecommendationFilter(
+      verified,
+      recommendationFilterOptions(votes, feedback, {
+        ...filterExtra,
+        musicProfileV2,
+        exploreRatio,
+      })
+    );
+    return { ok: true, play };
+  } catch (error) {
+    await recordRecommendationFilterFailure(error);
+    return {
+      ok: false,
+      play: [],
+      error: "recommendation-filter-failed",
+      publicMessage: bgT(
+        "推荐筛选失败，已停止播放以避免未经筛选的歌曲。",
+        "Recommendation filtering failed; stopped before playing unfiltered tracks."
+      ),
+    };
+  }
+}
+
+async function recordRecommendationFilterFailure(error) {
+  const message = error?.message ? String(error.message) : String(error);
+  console.error("[background] recommendation filter failed", error);
+  try {
+    const state = await getPlaybackDiagnosticsState();
+    await savePlaybackDiagnosticsState([
+      ...state,
+      {
+        context: "recommendation",
+        message: `recommendation filter failed: ${message}`.slice(0, 500),
+        audioError: "",
+        streamUrl: "",
+        track: { name: "", artist: "" },
+        stage: "filter",
+        startedAt: 0,
+        resolvedAt: 0,
+        loadedAt: 0,
+        playedAt: 0,
+        preloadStatus: "",
+        cacheHit: false,
+        retryCount: 0,
+        at: Date.now(),
+        classification: "filter-error",
+      },
+    ]);
+  } catch {}
+  broadcast({
+    type: "player.error",
+    error: message,
+    context: "recommendation",
+    audioError: "",
+    streamUrl: "",
+    classification: "filter-error",
+    canRetry: false,
+    publicMessage: bgT(
+      "推荐筛选失败，已停止播放以避免未经筛选的歌曲。",
+      "Recommendation filtering failed; stopped before playing unfiltered tracks."
+    ),
+  });
+}
+
+async function recordCandidateDiagnostics(failures) {
+  const list = Array.isArray(failures) ? failures : [];
+  if (!list.length) return;
+  const events = list.map((item) => ({
+    context: "resolve",
+    message: String(item?.message || "").slice(0, 500),
+    audioError: "",
+    streamUrl: "",
+    track: item?.track && typeof item.track === "object"
+      ? { name: String(item.track.name || "").slice(0, 120), artist: String(item.track.artist || "").slice(0, 120) }
+      : { name: "", artist: "" },
+    stage: "resolve",
+    startedAt: 0,
+    resolvedAt: 0,
+    loadedAt: 0,
+    playedAt: 0,
+    preloadStatus: "",
+    cacheHit: false,
+    retryCount: 0,
+    at: Date.now(),
+    classification: CANDIDATE_CLASSIFICATIONS.has(item?.classification)
+      ? item.classification
+      : "no-track",
+  }));
+  try {
+    const state = await getPlaybackDiagnosticsState();
+    await savePlaybackDiagnosticsState([...state, ...events]);
+  } catch {}
+  const first = events[0];
+  broadcast({
+    type: "player.error",
+    error: first.message,
+    context: first.context,
+    audioError: "",
+    streamUrl: "",
+    classification: first.classification,
+    canRetry: true,
+    publicMessage: bgT("暂时找不到可播放的歌曲，请稍后再试。", "Couldn't find a playable track right now. Please try again later."),
+  });
+}
+
+function cacheVerifiedCandidates(verified, prefs) {
+  const list = Array.isArray(verified) ? verified : [];
+  for (const candidate of list) {
+    const query = normalizeTrackQuery(candidate?.track || candidate);
+    if (!query?.name || !query?.artist || !candidate?.streamUrl) continue;
+    void sendNativeWithTimeout({ type: "cacheTrack", track: query, resolved: candidate }, 1200);
   }
 }
 
@@ -375,34 +695,40 @@ async function onChat(text, options = {}) {
   const prefs = await getPreferences();
 
   const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
-  const likedTracks = [];
-  const dislikedTracks = [];
-  Object.entries(votes).forEach(([key, v]) => {
-    const vote = Number(v);
-    if (vote !== 1 && vote !== -1) return;
-    const k = String(key || "");
-    const parts = k.split("|");
-    if (parts.length < 2) return;
-    const name = parts[0] ? String(parts[0]).trim() : "";
-    const artist = parts[1] ? String(parts[1]).trim() : "";
-    if (!name || !artist) return;
-    if (vote === 1) likedTracks.push({ name, artist });
-    else dislikedTracks.push({ name, artist });
+  const feedback = await buildRecommendationInputs(votes);
+  const feedbackState = await getPlaybackFeedbackState();
+  const musicProfileV2 = await getMusicProfile({
+    votes,
+    feedbackState,
+    profileSummary: profileSummary ?? "",
+    scene: sceneForHour(),
   });
+  const feedbackTracks = (items) =>
+    (items || []).map((track) => ({
+      name: String(track?.name || "").trim(),
+      artist: String(track?.artist || "").trim(),
+    })).filter((track) => track.name && track.artist).slice(0, 20);
+  const likedTracks = feedback.likedTracks;
+  const dislikedTracks = feedback.dislikedTracks;
 
   const payload = {
     type: "chat",
     text,
     lang: currentLang,
     djName: prefs.djName ?? "Claudefm",
-    provider: "netease",
+    provider: "musicdl",
     profileSummary: profileSummary ?? "",
+    musicProfileV2,
     turnCountSinceLastProfileRefresh: nextTurnCount % 3,
     forceProfileRefresh: nextTurnCount % 3 === 0,
     forceRecommend: Boolean(options?.forceRecommend),
     chatOnly: Boolean(options?.chatOnly),
     likedTracks: likedTracks.slice(0, 20),
     dislikedTracks: dislikedTracks.slice(0, 20),
+    recentTracks: feedbackTracks(feedback.recentTracks),
+    recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+    recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+    feedbackSummary: feedback.feedbackSummary,
     preferences: {
       localAiToolMode: prefs.localAiToolMode || "auto",
       localAiToolId: prefs.localAiToolId || "",
@@ -451,9 +777,45 @@ async function onChat(text, options = {}) {
 
   try {
     if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-      resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+      const radioPolicy = await getRadioPolicy();
+      const exploreRatio = radioPolicy?.explorationRatio;
+      const filtered = await verifyAndFilterMusicdlPlay(resp.result.play, {
+        prefs,
+        votes,
+        feedback,
+        musicProfileV2,
+        exploreRatio,
+        retry: async () => {
+          const retryResp = await Promise.race([
+            sendNative(payload),
+            new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "timeout" }), 135000)),
+          ]);
+          return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+        },
+      });
+      if (!filtered.ok) {
+            if (filtered.error === "recommendation-filter-failed") {
+              resp.result.say = filtered.publicMessage;
+              resp.result.play = [];
+            } else {
+        resp.result.play = [];
+            }
+      } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+        resp.result.play = [];
+      } else {
+        const batch = buildRadioBatchForQueue(filtered.play, {
+          musicProfileV2,
+          feedback,
+          exploreRatio,
+        });
+        resp.result.play = batch.play;
+        resp.result.batchSummary = batch.batchSummary;
+        resp.result.segue = batch.segue;
+      }
     }
-  } catch {}
+  } catch (error) {
+    console.warn("[background] chat recommendation pipeline failed", error);
+  }
 
   broadcast({ type: "chatResult", result: resp.result, toolContext: resp.toolContext || null });
   try {
@@ -563,24 +925,32 @@ async function prependListSectionTracks(kind, tracks) {
   return await sendNative({ type: "prependListSection", kind: k, tracks: cleaned });
 }
 
-function requestLocationFromPort(port) {
+function requestLocationFromPort(port, generation = welcomeGeneration) {
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
-      pendingLocationResolvers.delete(port);
+      if (pendingLocationResolvers.get(port)?.generation === generation) {
+        pendingLocationResolvers.delete(port);
+      }
       resolve({ ok: false, error: "timeout" });
     }, 12000);
 
-    pendingLocationResolvers.set(port, (payload) => {
+    const resolver = (payload) => {
       clearTimeout(timer);
-      pendingLocationResolvers.delete(port);
+      if (pendingLocationResolvers.get(port)?.generation === generation) {
+        pendingLocationResolvers.delete(port);
+      }
       resolve(payload);
-    });
+    };
+    resolver.generation = generation;
+    pendingLocationResolvers.set(port, resolver);
 
     try {
       port.postMessage({ type: "requestLocation" });
     } catch {
       clearTimeout(timer);
-      pendingLocationResolvers.delete(port);
+      if (pendingLocationResolvers.get(port)?.generation === generation) {
+        pendingLocationResolvers.delete(port);
+      }
       resolve({ ok: false, error: "port postMessage failed" });
     }
   });
@@ -592,6 +962,7 @@ async function maybeWelcome(port) {
 
   welcomeInFlight = true;
   const gen = welcomeGeneration;
+  welcomeGenerationForInFlight = gen;
   try {
     const ensure = await sendNative({
       type: "ensureMusicFile",
@@ -603,6 +974,7 @@ async function maybeWelcome(port) {
       console.warn("[ClaudeFM] Init music.md failed:", ensure?.error);
       broadcast({
         type: "chatResult",
+        welcome: true,
         result: { say: bgT("本地 AI 服务暂时不可用，请稍后再试", "Local AI service is temporarily unavailable, please try again later."), play: [] },
       });
       return;
@@ -610,6 +982,7 @@ async function maybeWelcome(port) {
     if (ensure.created) {
       broadcast({
         type: "chatResult",
+        welcome: true,
         result: {
           say: bgT(
             `已初始化 music.md（模板来自 ${MEMORY_TEMPLATE_PATH}）。你可以在本机 Claudefm 数据目录中找到它（macOS 默认 ~/Documents/Claudefm；Linux 默认 ~/.local/share/Claudefm；Windows 默认 %APPDATA%\\Claudefm）。`,
@@ -624,8 +997,21 @@ async function maybeWelcome(port) {
     const { profileSummary } = await chrome.storage.local.get("profileSummary");
     const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
     const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
+    const feedback = await buildRecommendationInputs(votes);
+    const feedbackState = await getPlaybackFeedbackState();
+    const musicProfileV2 = await getMusicProfile({
+      votes,
+      feedbackState,
+      profileSummary: profileSummary ?? "",
+      scene: sceneForHour(),
+    });
+    const feedbackTracks = (items) =>
+      (items || []).map((track) => ({
+        name: String(track?.name || "").trim(),
+        artist: String(track?.artist || "").trim(),
+      })).filter((track) => track.name && track.artist).slice(0, 20);
 
-    const loc = await requestLocationFromPort(port);
+    const loc = await requestLocationFromPort(port, gen);
     if (gen !== welcomeGeneration) return;
     const lat = loc?.coords?.latitude;
     const lon = loc?.coords?.longitude;
@@ -635,13 +1021,18 @@ async function maybeWelcome(port) {
       type: "welcome",
       lang: currentLang,
       djName: prefs.djName ?? "Claudefm",
-      provider: "netease",
+      provider: "musicdl",
       profileSummary: profileSummary ?? "",
+      musicProfileV2,
       templatePath: MEMORY_TEMPLATE_PATH,
       latitude: hasCoords ? lat : null,
       longitude: hasCoords ? lon : null,
-      likedTracks: [],
-      dislikedTracks: [],
+      likedTracks: feedbackTracks(feedback.likedTracks),
+      dislikedTracks: feedbackTracks(feedback.dislikedTracks),
+      recentTracks: feedbackTracks(feedback.recentTracks),
+      recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+      recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+      feedbackSummary: feedback.feedbackSummary,
       preferences: {
         localAiToolMode: prefs.localAiToolMode || "auto",
         localAiToolId: prefs.localAiToolId || "",
@@ -666,10 +1057,43 @@ async function maybeWelcome(port) {
       }
       try {
         if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-          resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+          const radioPolicy = await getRadioPolicy();
+          const exploreRatio = radioPolicy?.explorationRatio;
+          const filtered = await verifyAndFilterMusicdlPlay(resp.result.play, {
+            prefs,
+            votes,
+            feedback,
+            musicProfileV2,
+            exploreRatio,
+            retry: async () => {
+              const retryResp = await sendNative(payload);
+              return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+            },
+          });
+          if (!filtered.ok) {
+            if (filtered.error === "recommendation-filter-failed") {
+              resp.result.say = filtered.publicMessage;
+              resp.result.play = [];
+            } else {
+              resp.result.play = [];
+            }
+          } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+            resp.result.play = [];
+          } else {
+            const batch = buildRadioBatchForQueue(filtered.play, {
+              musicProfileV2,
+              feedback,
+              exploreRatio,
+            });
+            resp.result.play = batch.play;
+            resp.result.batchSummary = batch.batchSummary;
+            resp.result.segue = batch.segue;
+          }
         }
-      } catch {}
-      broadcast({ type: "chatResult", result: resp.result });
+      } catch (error) {
+        console.warn("[background] welcome recommendation pipeline failed", error);
+      }
+      broadcast({ type: "chatResult", welcome: true, result: resp.result });
       try {
         await appendDailyConversation("welcome", "", resp.result);
       } catch {}
@@ -680,11 +1104,14 @@ async function maybeWelcome(port) {
     } else {
       broadcast({
         type: "chatResult",
+        welcome: true,
         result: { say: resp?.error || bgT("欢迎语生成失败。", "Welcome message generation failed."), play: [] },
       });
     }
   } finally {
-    welcomeInFlight = false;
+    if (gen === welcomeGeneration) {
+      welcomeInFlight = false;
+    }
   }
 }
 
@@ -735,8 +1162,15 @@ chrome.runtime.onConnect.addListener(async (port) => {
     }
     if (msg.type === "resetSession") {
       autoRecommendDone = false;
-      welcomeInFlight = false;
       welcomeGeneration++;
+      if (welcomeInFlight && welcomeGenerationForInFlight !== welcomeGeneration) {
+        welcomeInFlight = false;
+      }
+      const locationResolver = pendingLocationResolvers.get(port);
+      if (locationResolver) {
+        pendingLocationResolvers.delete(port);
+        locationResolver({ ok: false, error: "session reset" });
+      }
       void maybeWelcome(port);
     }
   });
@@ -766,7 +1200,95 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "player.errorBroadcast") {
-        broadcast({ type: "player.error", error: msg.error || "", context: msg.context || "" });
+        const details = redactPlayerErrorPayload(msg);
+        console.warn("[background] player error", details);
+        broadcast({
+          type: "player.error",
+          error: details.error,
+          context: details.context,
+          audioError: details.audioError,
+          streamUrl: details.streamUrl,
+        });
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "getMusicProfile") {
+        const prefs = await getPreferences();
+        const { profileSummary } = await chrome.storage.local.get("profileSummary");
+        const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
+        const feedbackState = await getPlaybackFeedbackState();
+        const profile = await getMusicProfile({
+          votes: trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {},
+          feedbackState,
+          profileSummary: profileSummary ?? "",
+          scene: sceneForHour(),
+        });
+        sendResponse({ ok: true, profile });
+        return;
+      }
+      if (msg.type === "playbackFeedback") {
+        try {
+          const state = await getPlaybackFeedbackState();
+          const next = recordPlaybackFeedback(state, msg.event || {});
+          await savePlaybackFeedbackState(next);
+          const type = msg.event?.type;
+          if (type === "completed" || type === "skipped") {
+            await updateRadioPolicy(msg.event, { scene: sceneForHour() });
+          }
+        } catch (error) {
+          console.warn("[background] playback feedback save failed", error);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === "playbackDiagnostic") {
+        try {
+          const classified = classifyPlaybackFailure(msg.event || msg);
+          const state = await getPlaybackDiagnosticsState();
+          await savePlaybackDiagnosticsState([...state, classified.event]);
+          broadcast({
+            type: "player.error",
+            error: classified.event.message,
+            context: classified.event.context,
+            audioError: classified.event.audioError,
+            streamUrl: classified.event.streamUrl,
+            classification: classified.classification,
+            canRetry: classified.canRetry,
+            publicMessage: classified.publicMessage,
+          });
+        } catch (error) {
+          console.warn("[background] playback diagnostic failed", error);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+      if (
+        msg.type === "trackVote" &&
+        (Number(msg.vote) === 1 || Number(msg.vote) === -1)
+      ) {
+        try {
+          const vote = Number(msg.vote);
+          if (vote === -1) {
+            const state = await getPlaybackFeedbackState();
+            const next = recordPlaybackFeedback(state, {
+              type: "skipped",
+              track: msg.track || {},
+              listenedMs: 0,
+              at: Date.now(),
+            });
+            await savePlaybackFeedbackState(next);
+          }
+          await updateRadioPolicy(
+            {
+              type: vote === 1 ? "liked" : "disliked",
+              track: msg.track || {},
+              at: Date.now(),
+            },
+            { scene: sceneForHour() }
+          );
+        } catch (error) {
+          console.warn("[background] track vote feedback save failed", error);
+        }
         sendResponse({ ok: true });
         return;
       }
@@ -807,6 +1329,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "chat") {
+        autoRecommendDone = true;
+        welcomeGeneration++;
         sendResponse({ ok: true });
         void onChat(msg.text, { forceRecommend: Boolean(msg.forceRecommend), chatOnly: Boolean(msg.chatOnly) }).catch((error) => {
           const message = error?.message ? String(error.message) : String(error);
@@ -824,28 +1348,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const { profileSummary } = await chrome.storage.local.get("profileSummary");
           const { trackVotesV1 } = await chrome.storage.local.get("trackVotesV1");
           const votes = trackVotesV1 && typeof trackVotesV1 === "object" ? trackVotesV1 : {};
-          const likedTracks = [];
-          const dislikedTracks = [];
-          Object.entries(votes).forEach(([key, v]) => {
-            const vote = Number(v);
-            if (vote !== 1 && vote !== -1) return;
-            const k = String(key || "");
-            const parts = k.split("|");
-            if (parts.length < 2) return;
-            const name = parts[0] ? String(parts[0]).trim() : "";
-            const artist = parts[1] ? String(parts[1]).trim() : "";
-            if (!name || !artist) return;
-            if (vote === 1) likedTracks.push({ name, artist });
-            else dislikedTracks.push({ name, artist });
+          const feedback = await buildRecommendationInputs(votes);
+          const feedbackState = await getPlaybackFeedbackState();
+          const musicProfileV2 = await getMusicProfile({
+            votes,
+            feedbackState,
+            profileSummary: profileSummary ?? "",
+            scene: sceneForHour(),
           });
+          const feedbackTracks = (items) =>
+            (items || []).map((track) => ({
+              name: String(track?.name || "").trim(),
+              artist: String(track?.artist || "").trim(),
+            })).filter((track) => track.name && track.artist).slice(0, 20);
+          const { likedTracks, dislikedTracks } = feedback;
 
           const payload = {
             type: "nextBatch",
             lang: currentLang,
-            recentTracks: msg.recentTracks || [],
+            recentTracks: Array.from(new Map([
+              ...(feedbackTracks(feedback.recentTracks) || []),
+              ...(msg.recentTracks || []),
+            ].map((track) => [`${track?.name || ""}|${track?.artist || ""}`, track])).values()),
+            recentCompletedTracks: feedbackTracks(feedback.recentCompletedTracks),
+            recentSkippedTracks: feedbackTracks(feedback.recentSkippedTracks),
+            feedbackSummary: feedback.feedbackSummary,
             djName: prefs.djName ?? "Claudefm",
-            provider: "netease",
+            provider: "musicdl",
             profileSummary: profileSummary ?? "",
+            musicProfileV2,
             likedTracks: likedTracks.slice(0, 20),
             dislikedTracks: dislikedTracks.slice(0, 20),
             preferences: {
@@ -879,9 +1410,54 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           }
           try {
             if (resp.result && typeof resp.result === "object" && Array.isArray(resp.result.play)) {
-              resp.result.play = applyTrackVotesFilter(resp.result.play, votes);
+              const queuedTracks = Array.isArray(msg.recentTracks) ? msg.recentTracks : [];
+              const radioPolicy = await getRadioPolicy();
+              const exploreRatio = radioPolicy?.explorationRatio;
+              const filtered = await verifyAndFilterMusicdlPlay(resp.result.play, {
+                prefs,
+                votes,
+                feedback,
+                filterExtra: { queuedTracks },
+                musicProfileV2,
+                exploreRatio,
+                retry: async () => {
+                  const retryResp = await Promise.race([
+                    sendNative(payload),
+                    new Promise((resolve) => setTimeout(() => resolve({ ok: false, error: "nextBatch timeout" }), NB_TIMEOUT)),
+                  ]);
+                  return retryResp?.ok && Array.isArray(retryResp.result?.play) ? retryResp.result.play : [];
+                },
+              });
+              if (!filtered.ok) {
+                if (filtered.error === "recommendation-filter-failed") {
+                  void sendOffscreenCommand("player.nextBatchResult", {
+                    result: { play: [] },
+                    ttsAudioUrl: "",
+                  });
+                  broadcast({
+                    type: "chatNotify",
+                    result: { say: filtered.publicMessage, play: [] },
+                  });
+                  return;
+                }
+                resp.result.play = [];
+              } else if (!Array.isArray(filtered.play) || filtered.play.length === 0) {
+                resp.result.play = [];
+              } else {
+                const batch = buildRadioBatchForQueue(filtered.play, {
+                  musicProfileV2,
+                  feedback,
+                  queue: queuedTracks,
+                  exploreRatio,
+                });
+                resp.result.play = batch.play;
+                resp.result.batchSummary = batch.batchSummary;
+                resp.result.segue = batch.segue;
+              }
             }
-          } catch {}
+          } catch (error) {
+            console.warn("[background] nextBatch recommendation pipeline failed", error);
+          }
 
           void prependListSection("nextBatch", resp.result).catch(() => {});
           try {
@@ -911,7 +1487,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "resolveTrack") {
-        const res = await resolveTrackWithFallback(msg.track);
+        const res = await resolveTrack(msg.track);
         sendResponse(res);
         return;
       }
@@ -932,7 +1508,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       if (msg.type === "cleanupExpiredCache") {
-        const res = await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 3000);
+        const res = await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 60000);
         sendResponse(res || { ok: false, error: "no response" });
         return;
       }
@@ -1115,4 +1691,18 @@ chrome.tabs.onRemoved.addListener(async () => {
 
 chrome.tabs.onActivated.addListener(async () => {
   await updateExternalAudioState();
+});
+
+async function cleanupExpiredCacheInBackground() {
+  try {
+    await sendNativeWithTimeout({ type: "cleanupExpiredCache" }, 60000);
+  } catch {}
+}
+
+chrome.runtime.onStartup.addListener(() => {
+  void cleanupExpiredCacheInBackground();
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  void cleanupExpiredCacheInBackground();
 });

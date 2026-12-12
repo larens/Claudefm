@@ -1,14 +1,11 @@
 {
-  "name": "claudefm-ncm-api",
+  "name": "claudefm-musicdl-api",
   "version": "1.0.0",
-  "description": "NeteaseCloudMusicApi service for Claudefm",
+  "description": "MusicDL search and audio proxy service for Claudefm",
   "private": true,
   "type": "commonjs",
   "scripts": {
-    "start": "node start.cjs",
-    "dev": "node start.cjs"
-  },
-  "dependencies": {
-    "NeteaseCloudMusicApi": "^4.32.0"
+    "start": "python3 musicdl_server.py",
+    "dev": "python3 musicdl_server.py"
   }
 }

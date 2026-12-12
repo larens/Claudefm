@@ -1,0 +1,8 @@
+{
+  "provider": "minimax",
+  "api_key": "",
+  "group_id": "",
+  "endpoint": "https://api.minimax.cn/v1/music_generation",
+  "model": "music-3.0",
+  "audio_setting": { "sample_rate": 44100, "bitrate": 256000, "format": "mp3" }
+}
