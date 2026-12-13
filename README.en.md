@@ -11,6 +11,48 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
 <img src="https://github.com/larens/Claudefm/blob/main/docs/superpowers/specs/demo.png?raw=true" alt="Demo">
 
 
+> **If this project helps you, please give it a ⭐ Star:** https://github.com/larens/Claudefm
+>
+> Stars help more people discover the project and make it easier for you to find updates later.
+
+## One-Click Install With An AI Agent (recommended for non-technical users)
+
+Requirements: the tool must be able to run local terminal commands and read/write local files. A chat-only window cannot actually install it.
+
+Copy the entire block below into WorkBuddy, Claude Code, Codex, or another agent that can operate your computer:
+
+```text
+You are my local installation assistant. Install and initialize Claudefm on this computer. Do not delete my files or change unrelated settings. Ask for my approval before installing system dependencies.
+
+Repository: https://github.com/larens/Claudefm.git
+Target directory: ~/Claudefm (%USERPROFILE%\Claudefm on Windows). If it exists, run git pull first; otherwise git clone it.
+
+Do this in order:
+1. Check node -v and require >= 18. If Node.js is missing, tell me the install command for my OS and wait for my approval.
+2. In the target directory, run: node host/install.mjs --with-musicdl
+   This registers the Native Host, creates .venv, and installs musicdl. If it fails, run node host/install.mjs first and send me the full error.
+3. Record the absolute path of the extension directory (extension under the target directory) and the Extension IDs printed by the installer.
+4. Load the extension:
+   - If you can control the browser: open chrome://extensions, enable Developer mode, click "Load unpacked", and select the extension directory. Compare the ID shown there with the installer output. If they differ, run node host/install.mjs --extensionId <actual ID> --with-musicdl and restart the browser.
+   - If you cannot control the browser: stop and send me these 4 steps exactly. Wait for me to reply "loaded" before continuing:
+     1) Open chrome://extensions
+     2) Enable Developer mode
+     3) Click "Load unpacked"
+     4) Select <absolute extension directory>
+5. Verify:
+   - Run curl -sS http://127.0.0.1:3001/health. It should return {"ok":true,"service":"musicdl","port":3001}
+   - Click the Claudefm icon in the browser toolbar to open the Side Panel. The first-run Quick Start guide should show Host connected and MusicDL running.
+   - If it shows not connected, fully quit the browser and reopen it.
+6. Check claude --version. If Claude Code CLI is missing, do not log in or change my account; only give me the official install command and its impact, then wait for my approval.
+7. Finally summarize: commands run, repository directory, extension ID, Host/MusicDL verification results, and anything I still need to do manually.
+```
+
+"Load unpacked" is a Chrome UI action. An agent with computer control can do it; a terminal-only agent will stop and guide you through the clicks.
+
+Verified: in a fresh directory, `node host/install.mjs --with-musicdl` generates an `allowed_origins` entry matching that path, and `curl -sS http://127.0.0.1:3001/health` returns a healthy MusicDL response. The only step an agent may not be able to do is the Chrome "Load unpacked" click.
+
+If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, the repository is out of date. Run `git pull` or clone it again.
+
 ## Repo Layout
 
 - `extension/`: Chrome extension and Side Panel UI
@@ -71,44 +113,6 @@ Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recomme
 - Node.js `>=18` (recommended)
 - Python 3 (optional, fallback when Node.js is unavailable)
 - Claude Code CLI available as `claude`
-
-### 0. Let An AI Agent Install It (recommended for non-technical users)
-
-Requirements: the tool must be able to run local terminal commands and read/write local files. A chat-only window cannot actually install it.
-
-Copy the entire block below into WorkBuddy, Claude Code, Codex, or another agent that can operate your computer:
-
-```text
-You are my local installation assistant. Install and initialize Claudefm on this computer. Do not delete my files or change unrelated settings. Ask for my approval before installing system dependencies.
-
-Repository: https://github.com/larens/Claudefm.git
-Target directory: ~/Claudefm (%USERPROFILE%\Claudefm on Windows). If it exists, run git pull first; otherwise git clone it.
-
-Do this in order:
-1. Check node -v and require >= 18. If Node.js is missing, tell me the install command for my OS and wait for my approval.
-2. In the target directory, run: node host/install.mjs --with-musicdl
-   This registers the Native Host, creates .venv, and installs musicdl. If it fails, run node host/install.mjs first and send me the full error.
-3. Record the absolute path of the extension directory (extension under the target directory) and the Extension IDs printed by the installer.
-4. Load the extension:
-   - If you can control the browser: open chrome://extensions, enable Developer mode, click "Load unpacked", and select the extension directory. Compare the ID shown there with the installer output. If they differ, run node host/install.mjs --extensionId <actual ID> --with-musicdl and restart the browser.
-   - If you cannot control the browser: stop and send me these 4 steps exactly. Wait for me to reply "loaded" before continuing:
-     1) Open chrome://extensions
-     2) Enable Developer mode
-     3) Click "Load unpacked"
-     4) Select <absolute extension directory>
-5. Verify:
-   - Run curl -sS http://127.0.0.1:3001/health. It should return {"ok":true,"service":"musicdl","port":3001}
-   - Click the Claudefm icon in the browser toolbar to open the Side Panel. The first-run Quick Start guide should show Host connected and MusicDL running.
-   - If it shows not connected, fully quit the browser and reopen it.
-6. Check claude --version. If Claude Code CLI is missing, do not log in or change my account; only give me the official install command and its impact, then wait for my approval.
-7. Finally summarize: commands run, repository directory, extension ID, Host/MusicDL verification results, and anything I still need to do manually.
-```
-
-"Load unpacked" is a Chrome UI action. An agent with computer control can do it; a terminal-only agent will stop and guide you through the clicks.
-
-Verified: in a fresh directory, `node host/install.mjs --with-musicdl` generates an `allowed_origins` entry matching that path, and `curl -sS http://127.0.0.1:3001/health` returns a healthy MusicDL response. The only step an agent may not be able to do is the Chrome "Load unpacked" click.
-
-If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, the repository is out of date. Run `git pull` or clone it again.
 
 ### 1. Load The Extension
 

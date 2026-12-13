@@ -11,6 +11,48 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 <img src="https://github.com/larens/Claudefm/blob/main/docs/superpowers/specs/demo.png?raw=true" alt="Demo">
 
 
+> **如果这个项目对你有帮助，欢迎点个 ⭐ Star：** https://github.com/larens/Claudefm
+>
+> Star 能帮助项目被更多人发现，也方便你之后找到更新。
+
+## 给 AI Agent 一键安装（推荐给不熟悉命令的用户）
+
+适用条件：这个工具必须能执行本机终端命令、读写本地文件。如果只是纯聊天窗口，它无法真正安装，只能给你步骤。
+
+把下面整段复制给豆包工作、WorkBuddy、Claude Code、Codex 等支持本机操作的 Agent：
+
+```text
+你是我的本地安装助手。请在我这台电脑上完成 Claudefm 的安装和初始化。不要删除我的文件，不要修改与 Claudefm 无关的配置；安装系统依赖前先征得我的同意。
+
+仓库地址：https://github.com/larens/Claudefm.git
+目标目录：~/Claudefm（Windows 使用 %USERPROFILE%\Claudefm）。目录已存在就先 git pull；不存在就 git clone。
+
+按顺序完成：
+1. 检查 node -v，要求 >= 18。没有 Node.js 就告诉我，并给出当前系统的安装命令，等我确认后再安装。
+2. 进入目标目录，执行：node host/install.mjs --with-musicdl
+   这一步会注册 Native Host、创建 .venv 并安装 musicdl。失败时先执行 node host/install.mjs，再把完整报错发给我。
+3. 记录扩展目录的绝对路径（目标目录下的 extension），并记录安装脚本输出的 Extension IDs。
+4. 加载扩展：
+   - 如果你能控制浏览器：打开 chrome://extensions，开启“开发者模式”，点击“加载已解压的扩展程序”，选择上面的 extension 目录；然后把页面显示的扩展 ID 与安装脚本输出对比。不一致时执行 node host/install.mjs --extensionId <实际ID> --with-musicdl，并重启浏览器。
+   - 如果你不能控制浏览器：停下来，把下面 4 步原样发给我，等我回复“已加载”后继续：
+     1) 打开 chrome://extensions
+     2) 打开右上角“开发者模式”
+     3) 点击“加载已解压的扩展程序”
+     4) 选择 <扩展目录绝对路径>
+5. 验证：
+   - 执行 curl -sS http://127.0.0.1:3001/health，应返回 {"ok":true,"service":"musicdl","port":3001}
+   - 点击浏览器工具栏的 Claudefm 图标打开 Side Panel，首次会出现“快速开始”，应显示 Host 已连接、MusicDL 运行中。
+   - 如果显示未连接，完全退出浏览器再重新打开。
+6. 检查 claude --version。如果没有 Claude Code CLI，不要自动登录或修改账号，只把官方安装命令和影响告诉我，等我确认。
+7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果，以及还需要我手动做什么。
+```
+
+其中“加载已解压的扩展程序”是 Chrome 的浏览器界面操作：支持电脑控制的 Agent 可以代做；只能跑终端的 Agent 会停下来引导你点这几下。
+
+当前方式已验证：在全新目录执行 `node host/install.mjs --with-musicdl` 会生成与该目录匹配的 `allowed_origins`，`curl -sS http://127.0.0.1:3001/health` 能返回 MusicDL 健康状态。Agent 唯一可能无法代做的是 Chrome 的“加载已解压的扩展程序”点击。
+
+如果 Agent 报 `Missing extensionId` 或 `--with-musicdl` 不生效，说明仓库不是最新版本，先执行 `git pull` 或重新克隆。
+
 ## 仓库结构
 
 - `extension/`：Chrome 扩展与 Side Panel UI
@@ -63,44 +105,6 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 - Node.js `>=18`（推荐）
 - Python 3（可选，Node.js 不可用时回退使用）
 - Claude Code CLI 可执行，命令为 `claude`
-
-### 0. 交给 AI Agent 安装（推荐给不熟悉命令的用户）
-
-适用条件：这个工具必须能执行本机终端命令、读写本地文件。如果只是纯聊天窗口，它无法真正安装，只能给你步骤。
-
-把下面整段复制给豆包工作、WorkBuddy、Claude Code、Codex 等支持本机操作的 Agent：
-
-```text
-你是我的本地安装助手。请在我这台电脑上完成 Claudefm 的安装和初始化。不要删除我的文件，不要修改与 Claudefm 无关的配置；安装系统依赖前先征得我的同意。
-
-仓库地址：https://github.com/larens/Claudefm.git
-目标目录：~/Claudefm（Windows 使用 %USERPROFILE%\Claudefm）。目录已存在就先 git pull；不存在就 git clone。
-
-按顺序完成：
-1. 检查 node -v，要求 >= 18。没有 Node.js 就告诉我，并给出当前系统的安装命令，等我确认后再安装。
-2. 进入目标目录，执行：node host/install.mjs --with-musicdl
-   这一步会注册 Native Host、创建 .venv 并安装 musicdl。失败时先执行 node host/install.mjs，再把完整报错发给我。
-3. 记录扩展目录的绝对路径（目标目录下的 extension），并记录安装脚本输出的 Extension IDs。
-4. 加载扩展：
-   - 如果你能控制浏览器：打开 chrome://extensions，开启“开发者模式”，点击“加载已解压的扩展程序”，选择上面的 extension 目录；然后把页面显示的扩展 ID 与安装脚本输出对比。不一致时执行 node host/install.mjs --extensionId <实际ID> --with-musicdl，并重启浏览器。
-   - 如果你不能控制浏览器：停下来，把下面 4 步原样发给我，等我回复“已加载”后继续：
-     1) 打开 chrome://extensions
-     2) 打开右上角“开发者模式”
-     3) 点击“加载已解压的扩展程序”
-     4) 选择 <扩展目录绝对路径>
-5. 验证：
-   - 执行 curl -sS http://127.0.0.1:3001/health，应返回 {"ok":true,"service":"musicdl","port":3001}
-   - 点击浏览器工具栏的 Claudefm 图标打开 Side Panel，首次会出现“快速开始”，应显示 Host 已连接、MusicDL 运行中。
-   - 如果显示未连接，完全退出浏览器再重新打开。
-6. 检查 claude --version。如果没有 Claude Code CLI，不要自动登录或修改账号，只把官方安装命令和影响告诉我，等我确认。
-7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果，以及还需要我手动做什么。
-```
-
-其中“加载已解压的扩展程序”是 Chrome 的浏览器界面操作：支持电脑控制的 Agent 可以代做；只能跑终端的 Agent 会停下来引导你点这几下。
-
-当前方式已验证：在全新目录执行 `node host/install.mjs --with-musicdl` 会生成与该目录匹配的 `allowed_origins`，`curl -sS http://127.0.0.1:3001/health` 能返回 MusicDL 健康状态。Agent 唯一可能无法代做的是 Chrome 的“加载已解压的扩展程序”点击。
-
-如果 Agent 报 `Missing extensionId` 或 `--with-musicdl` 不生效，说明仓库不是最新版本，先执行 `git pull` 或重新克隆。
 
 ### 1. 加载扩展
 
