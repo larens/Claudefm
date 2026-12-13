@@ -254,12 +254,13 @@ def detect_local_ai_tools(force_refresh=False):
         elif mode == "path_probe":
             detected = detect_binary_for_tool(defn)
         installed = detected["found"]
-        callable_ = installed and defn.get("executionMode") == "cli"
+        adapter = defn.get("adapter", "")
+        callable_ = installed and defn.get("executionMode") == "cli" and adapter == "claude"
         status_text = "未安装"
         if installed and callable_:
             status_text = "已安装，可直接调用"
         elif installed:
-            status_text = "已安装，仅检测展示"
+            status_text = "已安装，暂不支持直接调用"
         tools.append({
             "id": defn.get("id", ""),
             "label": defn.get("label", ""),
@@ -267,6 +268,7 @@ def detect_local_ai_tools(force_refresh=False):
             "installed": installed,
             "callable": callable_,
             "executionMode": defn.get("executionMode", ""),
+            "adapter": adapter,
             "statusText": status_text,
             "resolvedPath": detected.get("path", ""),
             "priority": defn.get("priority", 99),

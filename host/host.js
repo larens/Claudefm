@@ -214,10 +214,11 @@ function detectLocalAiTools(forceRefresh = false) {
       detected = detectBinaryForTool(def);
     }
     const installed = detected.found;
-    const callable = installed && def.executionMode === "cli";
+    const adapter = def.adapter || "";
+    const callable = installed && def.executionMode === "cli" && adapter === "claude";
     let statusText = "未安装";
     if (installed && callable) statusText = "已安装，可直接调用";
-    else if (installed) statusText = "已安装，仅检测展示";
+    else if (installed) statusText = "已安装，暂不支持直接调用";
     tools.push({
       id: def.id,
       label: def.label,
@@ -225,6 +226,7 @@ function detectLocalAiTools(forceRefresh = false) {
       installed,
       callable,
       executionMode: def.executionMode,
+      adapter,
       statusText,
       resolvedPath: detected.path || "",
       priority: def.priority,

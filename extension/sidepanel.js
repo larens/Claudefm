@@ -1254,8 +1254,8 @@ async function refreshOnboardingStatus({ fromAuto = false } = {}) {
     if (elOnboardingHint) elOnboardingHint.textContent = `${detail}${log}`;
   } else if (elOnboardingHint) {
     elOnboardingHint.textContent = obT(
-      "聊天还需本机安装 Claude Code CLI，或在设置中配置云端 AI。",
-      "Chat also needs Claude Code CLI installed locally, or cloud AI configured in Settings."
+      "聊天还需本机安装 Claude Code、Codex、OpenCode 或 WorkBuddy，或在设置中配置云端 AI。",
+      "Chat also needs Claude Code, Codex, OpenCode, or WorkBuddy installed locally, or cloud AI configured in Settings."
     );
   }
 
@@ -1318,7 +1318,7 @@ async function refreshAiToolSettingsUI(forceRefresh = false) {
     for (const tool of tools) {
       const opt = document.createElement("option");
       opt.value = tool.id;
-      const statusSuffix = tool.callable ? (__lang === "en" ? "Callable" : "可直接调用") : tool.installed ? (__lang === "en" ? "Detection only" : "仅检测展示") : (__lang === "en" ? "Not installed" : "未安装");
+      const statusSuffix = tool.callable ? (__lang === "en" ? "Callable" : "可直接调用") : tool.installed ? (__lang === "en" ? "Not callable yet" : "暂不支持调用") : (__lang === "en" ? "Not installed" : "未安装");
       opt.textContent = `${tool.label} · ${statusSuffix}`;
       elAiToolSelect.appendChild(opt);
     }
@@ -1342,7 +1342,7 @@ async function refreshAiToolSettingsUI(forceRefresh = false) {
         elAiToolHint.textContent = "";
       }
     } else if (!recommendedId && tools.length) {
-      elAiToolHint.textContent = __t("未发现可直接调用的本地 AI 工具。请安装 Claude Code 或其他支持的工具。");
+      elAiToolHint.textContent = __t("未发现可直接调用的本地 AI 工具。请安装并登录 Claude Code、Codex、OpenCode 或 WorkBuddy。");
     } else {
       elAiToolHint.textContent = "";
     }

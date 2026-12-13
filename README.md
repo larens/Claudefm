@@ -4,7 +4,7 @@
 
 Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + 自动播放"做成一个本地优先的音乐助手。
 
-- 对话与推荐：通过 Native Messaging 调用本机 Claude Code CLI
+- 对话与推荐：通过 Native Messaging 调用本机已有的 AI 工具（Claude Code、Codex、OpenCode、WorkBuddy 等）
 - 本地数据：Host 落盘到本机目录，扩展状态保存在 `chrome.storage.local`
 - 音乐播放：由本地 MusicDL 服务提供搜索与完整音频代理
 
@@ -43,8 +43,8 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
    - 执行 curl -sS http://127.0.0.1:3001/health，应返回 {"ok":true,"service":"musicdl","port":3001}
    - 点击浏览器工具栏的 Claudefm 图标打开 Side Panel，首次会出现“快速开始”，应显示 Host 已连接、MusicDL 运行中。
    - 如果显示未连接，完全退出浏览器再重新打开。
-6. 检查 claude --version。如果没有 Claude Code CLI，不要自动登录或修改账号，只把官方安装命令和影响告诉我，等我确认。
-7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果，以及还需要我手动做什么。
+6. 检查本地可用的 AI 工具：依次尝试 claude --version、codex --version、opencode --version；WorkBuddy 安装后自带 CodeBuddy CLI。至少有一个可用即可。不要自动登录或修改账号；如果一个都没有，只把可选安装方案和影响告诉我，等我确认。
+7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果、可用的本地 AI 工具，以及还需要我手动做什么。
 ```
 
 其中“加载已解压的扩展程序”是 Chrome 的浏览器界面操作：支持电脑控制的 Agent 可以代做；只能跑终端的 Agent 会停下来引导你点这几下。
@@ -52,6 +52,19 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 当前方式已验证：在全新目录执行 `node host/install.mjs --with-musicdl` 会生成与该目录匹配的 `allowed_origins`，`curl -sS http://127.0.0.1:3001/health` 能返回 MusicDL 健康状态。Agent 唯一可能无法代做的是 Chrome 的“加载已解压的扩展程序”点击。
 
 如果 Agent 报 `Missing extensionId` 或 `--with-musicdl` 不生效，说明仓库不是最新版本，先执行 `git pull` 或重新克隆。
+
+## 本地 AI 引擎
+
+Host 会自动检测本机已安装的 AI 工具，当前可直接调用：
+
+- **Claude Code**：命令 `claude`
+- **Codex**：命令 `codex`
+- **OpenCode**：命令 `opencode`
+- **WorkBuddy**：调用应用内置的 CodeBuddy CLI，需先在 WorkBuddy 中登录
+
+如果同时安装了多个工具，可以在 Side Panel 设置 → AI 引擎中选择“自动检测”或手动指定。工具未登录时，聊天会提示先完成登录，不会静默失败。
+
+OpenCode 未登录时可先执行 `opencode auth login`；WorkBuddy 请先在桌面应用中登录。
 
 ## 仓库结构
 
@@ -79,7 +92,7 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 │ extension/   │                            │ host.cjs / host.py         │
 └──────┬───────┘                            └───────────┬────────────────┘
        │                                               │
-       │ chrome.runtime.sendMessage / port             │ claude --bare
+       │ chrome.runtime.sendMessage / port             │ local AI CLI
        │                                               │ + local files/cache
 ┌──────▼────────────────────┐         ┌────────────────▼────────────────┐
 │ Background Service Worker │         │ TTS Local HTTP Server (lazy)   │
@@ -104,7 +117,7 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 - Chrome / Edge / Brave / Arc / Chromium 等 Chromium 浏览器
 - Node.js `>=18`（推荐）
 - Python 3（可选，Node.js 不可用时回退使用）
-- Claude Code CLI 可执行，命令为 `claude`
+- 至少安装一个可调用的本地 AI 工具：Claude Code、Codex、OpenCode 或 WorkBuddy
 
 ### 1. 加载扩展
 
@@ -325,9 +338,11 @@ node host/install.mjs --with-musicdl
 - 重新执行 `node host/install.mjs`；如果扩展不是从仓库的 `extension/` 加载的，传入 `--extensionId <ID>`
 - 完全退出并重启浏览器
 
-- 找不到 `claude`
-- 确认 Claude Code CLI 已安装，且 `claude` 在 `PATH` 中
-- 或设置环境变量 `CLAUDE_BIN` 指向可执行文件绝对路径
+- 找不到可用的本地 AI 工具
+- 安装并登录 Claude Code、Codex、OpenCode 或 WorkBuddy 中的任意一个
+- Claude Code、Codex、OpenCode 需要对应命令在 `PATH` 中；也可以用 `CLAUDE_BIN`、`CODEX_BIN`、`OPENCODE_BIN` 指定绝对路径
+- WorkBuddy 需要先安装桌面应用并完成登录
+- 可在 Side Panel 设置 → AI 引擎中点击“刷新检测”，确认工具状态
 
 - 歌曲无法播放（音源问题）
 - 运行 `./services/musicdl/start.sh` 启动 MusicDL，默认地址 `http://localhost:3001`

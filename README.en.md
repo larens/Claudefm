@@ -4,7 +4,7 @@ English · [中文](./README.md)
 
 Claudefm is a Chromium Side Panel extension that turns DJ chat, playlist recommendations, and autoplay into a local-first music assistant.
 
-- Chat and recommendations via Native Messaging to your local Claude Code CLI
+- Chat and recommendations via Native Messaging to a local AI tool (Claude Code, Codex, OpenCode, WorkBuddy, etc.)
 - Local data stored by the host on disk; extension state in `chrome.storage.local`
 - Music playback via a local MusicDL search and full-audio proxy service
 
@@ -43,8 +43,8 @@ Do this in order:
    - Run curl -sS http://127.0.0.1:3001/health. It should return {"ok":true,"service":"musicdl","port":3001}
    - Click the Claudefm icon in the browser toolbar to open the Side Panel. The first-run Quick Start guide should show Host connected and MusicDL running.
    - If it shows not connected, fully quit the browser and reopen it.
-6. Check claude --version. If Claude Code CLI is missing, do not log in or change my account; only give me the official install command and its impact, then wait for my approval.
-7. Finally summarize: commands run, repository directory, extension ID, Host/MusicDL verification results, and anything I still need to do manually.
+6. Check local AI tools: try claude --version, codex --version, and opencode --version; WorkBuddy includes the CodeBuddy CLI after installation. At least one is enough. Do not log in or change my account; if none are available, only give me the available installation options and their impact, then wait for my approval.
+7. Finally summarize: commands run, repository directory, extension ID, Host/MusicDL verification results, available local AI tools, and anything I still need to do manually.
 ```
 
 "Load unpacked" is a Chrome UI action. An agent with computer control can do it; a terminal-only agent will stop and guide you through the clicks.
@@ -52,6 +52,19 @@ Do this in order:
 Verified: in a fresh directory, `node host/install.mjs --with-musicdl` generates an `allowed_origins` entry matching that path, and `curl -sS http://127.0.0.1:3001/health` returns a healthy MusicDL response. The only step an agent may not be able to do is the Chrome "Load unpacked" click.
 
 If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, the repository is out of date. Run `git pull` or clone it again.
+
+## Local AI Engine
+
+The host automatically detects installed local AI tools. The following can be called directly:
+
+- **Claude Code**: `claude`
+- **Codex**: `codex`
+- **OpenCode**: `opencode`
+- **WorkBuddy**: uses the bundled CodeBuddy CLI and requires signing in to WorkBuddy first
+
+If multiple tools are installed, choose Auto Detect or a specific tool in Side Panel Settings → AI Engine. If a tool is not signed in, chat reports a clear login error instead of failing silently.
+
+For OpenCode, run `opencode auth login` first; for WorkBuddy, sign in to the desktop app first.
 
 ## Repo Layout
 
@@ -87,7 +100,7 @@ If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, th
 │ extension/   │                            │ host.cjs / host.py         │
 └──────┬───────┘                            └───────────┬────────────────┘
        │                                               │
-       │ chrome.runtime.sendMessage / port             │ claude --bare
+       │ chrome.runtime.sendMessage / port             │ local AI CLI
        │                                               │ + local files/cache
 ┌──────▼────────────────────┐         ┌────────────────▼────────────────┐
 │ Background Service Worker │         │ TTS Local HTTP Server (lazy)   │
@@ -112,7 +125,7 @@ If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, th
 - Chrome / Edge / Brave / Arc / Chromium
 - Node.js `>=18` (recommended)
 - Python 3 (optional, fallback when Node.js is unavailable)
-- Claude Code CLI available as `claude`
+- At least one callable local AI tool: Claude Code, Codex, OpenCode, or WorkBuddy
 
 ### 1. Load The Extension
 
@@ -333,9 +346,11 @@ Typical contents:
 - Re-run `node host/install.mjs`; pass `--extensionId <ID>` if the extension is not loaded from the repo's `extension/`
 - Fully quit and restart the browser
 
-- `claude` not found
-- Install Claude Code CLI and ensure `claude` is available in `PATH`
-- Or set `CLAUDE_BIN` to the absolute executable path
+- No callable local AI tool found
+- Install and sign in to Claude Code, Codex, OpenCode, or WorkBuddy
+- Claude Code, Codex, and OpenCode require their commands in `PATH`; you can also set `CLAUDE_BIN`, `CODEX_BIN`, or `OPENCODE_BIN` to an absolute path
+- WorkBuddy requires the desktop app and a completed sign-in
+- Open Side Panel Settings → AI Engine and click Refresh Detection to check the tool status
 
 - Songs won't play (music source issue)
 - Run `./services/musicdl/start.sh` to start MusicDL at `http://localhost:3001`

@@ -222,6 +222,18 @@ function findBinaryInDirs(dirs, binName, extensions = [""]) {
   return "";
 }
 
+function findBundleBinary(toolDef, appPath, platform = os.platform()) {
+  const configured = toolDef && toolDef.bundleBinaries;
+  const relativePaths = configured && Array.isArray(configured[platform]) ? configured[platform] : [];
+  for (const relativePath of relativePaths) {
+    const candidate = path.join(appPath, relativePath);
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return "";
+}
+
 function findClaudeBinary() {
   const envBin = process.env.CLAUDE_BIN || process.env.CLAUDE_PATH;
   if (envBin && fs.existsSync(envBin)) return String(envBin);
@@ -334,21 +346,30 @@ function detectAppForTool(toolDef) {
   const home = os.homedir();
   const platform = os.platform();
   for (const name of appCandidates) {
-    const appName = name.endsWith(".app") ? name : name + ".app";
+    const appName = platform === "darwin" ? (name.endsWith(".app") ? name : name + ".app") : name;
     if (platform === "darwin") {
       const dirs = ["/Applications", path.join(home, "Applications")];
       for (const dir of dirs) {
         const p = path.join(dir, appName);
         try {
-          if (fs.existsSync(p)) return { found: true, path: p };
+          if (fs.existsSync(p)) {
+            const bundleBinary = findBundleBinary(toolDef, p, platform);
+            return { found: true, path: bundleBinary || p };
+          }
         } catch {}
       }
     } else if (platform === "win32") {
       const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-      const p = path.join(localAppData, "Programs", name);
-      try {
-        if (fs.existsSync(p)) return { found: true, path: p };
-      } catch {}
+      const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+      for (const dir of [path.join(localAppData, "Programs"), programFiles]) {
+        const p = path.join(dir, appName);
+        try {
+          if (fs.existsSync(p)) {
+            const bundleBinary = findBundleBinary(toolDef, p, platform);
+            return { found: true, path: bundleBinary || p };
+          }
+        } catch {}
+      }
     } else {
       const p = path.join("/usr", "share", "applications", name.toLowerCase() + ".desktop");
       try {
@@ -384,10 +405,14 @@ function detectLocalAiTools(forceRefresh = false) {
       detected = detectBinaryForTool(def);
     }
     const installed = detected.found;
-    const callable = installed && def.executionMode === "cli";
+    let detectedPathIsFile = false;
+    try {
+      detectedPathIsFile = Boolean(detected.path) && fs.statSync(detected.path).isFile();
+    } catch {}
+    const callable = installed && detectedPathIsFile && def.executionMode === "cli" && Boolean(def.adapter);
     let statusText = "未安装";
     if (installed && callable) statusText = "已安装，可直接调用";
-    else if (installed) statusText = "已安装，仅检测展示";
+    else if (installed) statusText = "已安装，暂不支持直接调用";
     tools.push({
       id: def.id,
       label: def.label,
@@ -395,6 +420,7 @@ function detectLocalAiTools(forceRefresh = false) {
       installed,
       callable,
       executionMode: def.executionMode,
+      adapter: def.adapter || "",
       statusText,
       resolvedPath: detected.path || "",
       priority: def.priority,
@@ -425,6 +451,200 @@ function resolveLocalAiTool(preferences, detectionResult) {
   return { tool, mode: "auto", resolvedToolId: recId };
 }
 
+const LOCAL_AI_TIMEOUT_MS = 120000;
+
+function summarizeProcessOutput(text, maxLength = 600) {
+  const compact = String(text || "").replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+  return compact.length > maxLength ? `${compact.slice(0, maxLength)}…` : compact;
+}
+
+function isLocalAiAuthError(text) {
+  return /authentication required|please\s+(?:use\s+\/login|log\s*in|sign\s*in)|not\s+logged\s+in|sign-in has expired|unauthorized|invalid api key|api key.*(?:missing|invalid)|http\s*401|\b401\b/i.test(
+    String(text || "")
+  );
+}
+
+function buildAuthRequiredError(tool, detail) {
+  const suffix = summarizeProcessOutput(detail);
+  return {
+    ok: false,
+    error: `工具 ${tool.label} 尚未登录或登录已过期，请先在对应工具中完成登录${suffix ? `（${suffix}）` : ""}`,
+  };
+}
+
+function runAiCliProcess(command, args, options = {}) {
+  return new Promise((resolve) => {
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : LOCAL_AI_TIMEOUT_MS;
+    let child;
+    try {
+      child = spawn(command, args, {
+        cwd: options.cwd || undefined,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...buildExecEnv(), ...(options.env || {}) },
+      });
+    } catch (error) {
+      resolve({ ok: false, spawnError: error?.message || String(error), stdout: "", stderr: "" });
+      return;
+    }
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ...result, stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      finish({ ok: false, timedOut: true, code: null });
+    }, timeoutMs);
+    child.on("error", (error) => {
+      finish({ ok: false, spawnError: error?.message || String(error), code: null });
+    });
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("close", (code) => {
+      finish({ ok: code === 0, code });
+    });
+  });
+}
+
+function processFailure(tool, outcome, extra = "") {
+  const combined = [outcome?.stderr, outcome?.stdout, extra].filter(Boolean).join("\n");
+  if (isLocalAiAuthError(combined)) return buildAuthRequiredError(tool, combined);
+  if (outcome?.timedOut) return { ok: false, error: `${tool.label} 响应超时（${Math.round(LOCAL_AI_TIMEOUT_MS / 1000)}s）` };
+  if (outcome?.spawnError) return { ok: false, error: `无法启动 ${tool.label}：${outcome.spawnError}` };
+  const detail = summarizeProcessOutput(outcome?.stderr || outcome?.stdout || extra);
+  return { ok: false, error: `${tool.label} 调用失败${outcome?.code != null ? `（退出码 ${outcome.code}）` : ""}${detail ? `：${detail}` : ""}` };
+}
+
+function extractAiStructuredResult(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  for (const key of ["structured_output", "structuredOutput", "structured_result"]) {
+    if (payload[key] && typeof payload[key] === "object") return payload[key];
+  }
+  for (const key of ["result", "response", "text", "message"]) {
+    const value = payload[key];
+    if (typeof value === "string") {
+      const parsed = extractJsonFromText(value);
+      if (parsed) return parsed;
+    } else if (value && typeof value === "object" && typeof value.say === "string") {
+      return value;
+    }
+  }
+  if (typeof payload.say === "string" && Array.isArray(payload.play)) return payload;
+  return null;
+}
+
+function extractOpenCodeEvents(raw) {
+  const cleaned = String(raw || "").replace(/\u001b\[[0-9;]*m/g, "").trim();
+  if (!cleaned) return { text: "", error: "" };
+  const events = [];
+  for (const line of cleaned.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parsed = safeJsonParse(trimmed);
+    if (parsed) events.push(parsed);
+  }
+  if (!events.length) {
+    const parsed = extractJsonFromText(cleaned);
+    if (parsed) events.push(parsed);
+  }
+  const textParts = [];
+  const errors = [];
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    const part = event.part;
+    if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      textParts.push(part.text);
+    } else if (event.type === "text" && typeof event.text === "string" && event.text.trim()) {
+      textParts.push(event.text);
+    } else if (event.type === "result" && typeof event.result === "string" && event.result.trim()) {
+      textParts.push(event.result);
+    }
+    if (event.type === "error") {
+      const error = event.error;
+      const message = error?.data?.message || error?.message || (typeof error === "string" ? error : "");
+      if (message) errors.push(String(message));
+    }
+  }
+  return { text: textParts.join("\n").trim(), error: errors.join("\n").trim() };
+}
+
+async function runCodex(tool, prompt, schema) {
+  let tempDir = "";
+  try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "claudefm-codex-"));
+    const schemaPath = path.join(tempDir, "schema.json");
+    const outputPath = path.join(tempDir, "last-message.txt");
+    fs.writeFileSync(schemaPath, JSON.stringify(schema), "utf8");
+    const args = [
+      "exec",
+      "--skip-git-repo-check",
+      "--sandbox",
+      "read-only",
+      "--output-schema",
+      schemaPath,
+      "-o",
+      outputPath,
+      prompt,
+    ];
+    const outcome = await runAiCliProcess(tool.resolvedPath || "codex", args, { cwd: tempDir });
+    let output = "";
+    try {
+      if (fs.existsSync(outputPath)) output = fs.readFileSync(outputPath, "utf8");
+    } catch {}
+    const parsed = extractJsonFromText(output);
+    if (parsed) return { ok: true, result: parsed };
+    return processFailure(tool, outcome, output);
+  } catch (error) {
+    return { ok: false, error: `${tool.label} 调用失败：${error?.message || error}` };
+  } finally {
+    if (tempDir) {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+async function runOpenCode(tool, prompt) {
+  const authOutcome = await runAiCliProcess(tool.resolvedPath || "opencode", ["auth", "list"], { timeoutMs: 5000 });
+  if (authOutcome.ok && /\b0\s+credentials\b/i.test(authOutcome.stdout)) {
+    return {
+      ok: false,
+      error: `${tool.label} 尚未登录，请先执行 opencode auth login 完成登录`,
+    };
+  }
+  const outcome = await runAiCliProcess(tool.resolvedPath || "opencode", ["run", "--format", "json", prompt]);
+  const eventResult = extractOpenCodeEvents(outcome.stdout);
+  const combined = [outcome.stderr, eventResult.error, outcome.stdout].filter(Boolean).join("\n");
+  if (isLocalAiAuthError(combined)) return buildAuthRequiredError(tool, combined);
+  if (outcome.timedOut || outcome.spawnError || outcome.code !== 0) return processFailure(tool, outcome, eventResult.error);
+  const parsed = extractJsonFromText(eventResult.text);
+  if (parsed) return { ok: true, result: parsed };
+  return { ok: false, error: `${tool.label} 未返回可解析的 JSON${eventResult.text ? `：${summarizeProcessOutput(eventResult.text)}` : ""}` };
+}
+
+async function runCodeBuddy(tool, prompt, schema) {
+  const args = ["--print", "--output-format", "json", "--json-schema", JSON.stringify(schema), prompt];
+  const env = {};
+  if (String(tool.resolvedPath || "").includes("app.asar.unpacked")) {
+    env.CODEBUDDY_FORCE_LITE_WB_BUNDLE = "1";
+  }
+  const outcome = await runAiCliProcess(tool.resolvedPath || "codebuddy", args, { env });
+  const payload = extractJsonFromText(outcome.stdout);
+  const result = extractAiStructuredResult(payload);
+  if (result) return { ok: true, result };
+  const combined = [outcome.stderr, outcome.stdout].filter(Boolean).join("\n");
+  if (isLocalAiAuthError(combined)) return buildAuthRequiredError(tool, combined);
+  return processFailure(tool, outcome, payload ? "输出中缺少结构化结果" : "");
+}
+
 function runWithLocalAiTool(tool, prompt, schema) {
   if (!tool) return { ok: false, error: "未指定工具" };
   if (!tool.callable) {
@@ -433,9 +653,18 @@ function runWithLocalAiTool(tool, prompt, schema) {
     }
     return { ok: false, error: `工具 ${tool.label} 当前不可用` };
   }
-  if (tool.id === "claude_code") return runClaudeWithRetry(prompt, schema);
-  // Future adapters for codex, gemini_cli, etc. go here
-  return { ok: false, error: `工具 ${tool.label} 暂无适配器` };
+  switch (tool.adapter) {
+    case "claude":
+      return runClaudeWithRetry(prompt, schema);
+    case "codex":
+      return runCodex(tool, prompt, schema);
+    case "opencode":
+      return runOpenCode(tool, prompt);
+    case "codebuddy":
+      return runCodeBuddy(tool, prompt, schema);
+    default:
+      return { ok: false, error: `工具 ${tool.label} 暂无适配器` };
+  }
 }
 
 function sanitizeMarkdownOutput(text, requiredHeading) {
@@ -3704,4 +3933,9 @@ module.exports = {
   ensureMusicdlRunning,
   getMusicdlLauncherPath,
   probeMusicdlHealth,
+  detectLocalAiTools,
+  extractAiStructuredResult,
+  extractOpenCodeEvents,
+  isLocalAiAuthError,
+  runWithLocalAiTool,
 };
