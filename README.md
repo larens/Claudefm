@@ -64,17 +64,60 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 - Python 3（可选，Node.js 不可用时回退使用）
 - Claude Code CLI 可执行，命令为 `claude`
 
+### 0. 交给 AI Agent 安装（推荐给不熟悉命令的用户）
+
+适用条件：这个工具必须能执行本机终端命令、读写本地文件。如果只是纯聊天窗口，它无法真正安装，只能给你步骤。
+
+把下面整段复制给豆包工作、WorkBuddy、Claude Code、Codex 等支持本机操作的 Agent：
+
+```text
+你是我的本地安装助手。请在我这台电脑上完成 Claudefm 的安装和初始化。不要删除我的文件，不要修改与 Claudefm 无关的配置；安装系统依赖前先征得我的同意。
+
+仓库地址：https://github.com/larens/Claudefm.git
+目标目录：~/Claudefm（Windows 使用 %USERPROFILE%\Claudefm）。目录已存在就先 git pull；不存在就 git clone。
+
+按顺序完成：
+1. 检查 node -v，要求 >= 18。没有 Node.js 就告诉我，并给出当前系统的安装命令，等我确认后再安装。
+2. 进入目标目录，执行：node host/install.mjs --with-musicdl
+   这一步会注册 Native Host、创建 .venv 并安装 musicdl。失败时先执行 node host/install.mjs，再把完整报错发给我。
+3. 记录扩展目录的绝对路径（目标目录下的 extension），并记录安装脚本输出的 Extension IDs。
+4. 加载扩展：
+   - 如果你能控制浏览器：打开 chrome://extensions，开启“开发者模式”，点击“加载已解压的扩展程序”，选择上面的 extension 目录；然后把页面显示的扩展 ID 与安装脚本输出对比。不一致时执行 node host/install.mjs --extensionId <实际ID> --with-musicdl，并重启浏览器。
+   - 如果你不能控制浏览器：停下来，把下面 4 步原样发给我，等我回复“已加载”后继续：
+     1) 打开 chrome://extensions
+     2) 打开右上角“开发者模式”
+     3) 点击“加载已解压的扩展程序”
+     4) 选择 <扩展目录绝对路径>
+5. 验证：
+   - 执行 curl -sS http://127.0.0.1:3001/health，应返回 {"ok":true,"service":"musicdl","port":3001}
+   - 点击浏览器工具栏的 Claudefm 图标打开 Side Panel，首次会出现“快速开始”，应显示 Host 已连接、MusicDL 运行中。
+   - 如果显示未连接，完全退出浏览器再重新打开。
+6. 检查 claude --version。如果没有 Claude Code CLI，不要自动登录或修改账号，只把官方安装命令和影响告诉我，等我确认。
+7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果，以及还需要我手动做什么。
+```
+
+其中“加载已解压的扩展程序”是 Chrome 的浏览器界面操作：支持电脑控制的 Agent 可以代做；只能跑终端的 Agent 会停下来引导你点这几下。
+
+当前方式已验证：在全新目录执行 `node host/install.mjs --with-musicdl` 会生成与该目录匹配的 `allowed_origins`，`curl -sS http://127.0.0.1:3001/health` 能返回 MusicDL 健康状态。Agent 唯一可能无法代做的是 Chrome 的“加载已解压的扩展程序”点击。
+
+如果 Agent 报 `Missing extensionId` 或 `--with-musicdl` 不生效，说明仓库不是最新版本，先执行 `git pull` 或重新克隆。
+
 ### 1. 加载扩展
 
 1. 打开 `chrome://extensions`
 2. 开启开发者模式
 3. 选择 `Load unpacked`
 4. 选择仓库中的 `extension/`
-5. 复制扩展 ID（形如 `abcdefghijklmnop`）
 
 ### 2. 安装 Native Host
 
-在仓库根目录执行（将 `<ID>` 替换为上一步复制的扩展 ID）：
+在仓库根目录执行：
+
+```bash
+node host/install.mjs
+```
+
+安装脚本会根据 `extension/` 的绝对路径自动推导扩展 ID。如果把扩展加载到了其他目录，或者自动推导的 ID 与 `chrome://extensions` 中显示的不一致，再显式传入：
 
 ```bash
 node host/install.mjs --extensionId <ID>
@@ -88,21 +131,34 @@ node host/install.mjs --extensionId <ID>
 - 生成 `music.md`、`list.md`
 - 创建 `cache/`、`cache/tracks/`、`cache/covers/`、`cache/tts/`
 
+首次打开 Side Panel 时会自动显示“快速开始”引导，检测 Host 和 MusicDL 状态，并可直接复制注册命令。之后也可以在“设置 → 初始化引导”中重新打开。
+
 ### 3. 启动音乐源（MusicDL）
 
 音乐播放依赖本地运行的 [MusicDL](https://github.com/larens/musicdl) 服务。项目已集成搜索与音频代理服务，位于 `services/musicdl/musicdl_server.py`。旧网易云 API 工程已移除。
 
+可以让安装脚本自动创建 `.venv` 并安装依赖：
+
 ```bash
-# 前置条件：Python 3 和 musicdl 依赖
-pip install musicdl
+node host/install.mjs --with-musicdl
+```
+
+也可以手动准备 Python 环境：
+
+```bash
+# 建议使用仓库内虚拟环境，`start.sh` 会自动优先使用 `.venv`
+python3 -m venv .venv
+.venv/bin/pip install musicdl
 
 # 启动搜索与音频代理服务
 ./services/musicdl/start.sh
 ```
 
-服务默认运行在 `http://localhost:3001`。扩展激活时会自动检查 MusicDL 健康状态。
+如果已经用其他 Python 安装了 musicdl，可通过 `MUSICDL_PYTHON=/absolute/path/to/python` 指定解释器。
 
-macOS 可以安装 LaunchAgent，由系统负责启动并保持服务运行：
+服务默认运行在 `http://localhost:3001`。扩展连接 Native Host 时会检查 MusicDL，未运行则自动拉起。
+
+macOS 仍可安装 LaunchAgent，让服务常驻或在扩展打开前预热：
 
 ```bash
 ./services/musicdl/install-launch-agent.sh
@@ -192,13 +248,14 @@ DJ 推荐语通过 TTS（Text-to-Speech）转换为语音播放。Host 按以下
 
 ## 高级安装选项
 
-默认情况下 `--extensionId` 即可完成安装。如需自定义数据目录或指定 Host 路径，可使用以下方式：
+默认情况下执行 `node host/install.mjs` 即可完成安装，扩展 ID 会自动从 `extension/` 推导。如需使用其他扩展目录、自定义数据目录或指定 Host 路径，可使用以下方式：
 
 ### CLI 参数
 
 ```bash
 node host/install.mjs --extensionId <ID> --dataDir /absolute/path/to/data
 node host/install.mjs --config host/install-linux.json
+node host/install.mjs --with-musicdl
 ```
 
 ### 编辑平台配置文件
@@ -211,7 +268,7 @@ node host/install.mjs --config host/install-linux.json
 
 ```json
 {
-  "extensionId": "YOUR_EXTENSION_ID"
+  "dataDir": "/absolute/path/to/Claudefm-data"
 }
 ```
 
@@ -219,7 +276,7 @@ node host/install.mjs --config host/install-linux.json
 
 ```json
 {
-  "extensionId": "YOUR_EXTENSION_ID",
+  "extensionId": "abcdefghijklmnopabcdefghijklmnop",
   "dataDir": "/absolute/path/to/Claudefm-data",
   "hostAbsolutePath": "/absolute/path/to/claudefm-host.sh"
 }
@@ -260,8 +317,8 @@ node host/install.mjs --config host/install-linux.json
 ## Troubleshooting
 
 - `forbidden` / `Not allowed`
-- 确认配置文件中的 `extensionId` 与 `chrome://extensions` 中显示的一致
-- 重新执行 `node host/install.mjs`
+- 确认 `allowed_origins` 中的扩展 ID 与 `chrome://extensions` 中显示的一致
+- 重新执行 `node host/install.mjs`；如果扩展不是从仓库的 `extension/` 加载的，传入 `--extensionId <ID>`
 - 完全退出并重启浏览器
 
 - 找不到 `claude`
@@ -270,6 +327,8 @@ node host/install.mjs --config host/install-linux.json
 
 - 歌曲无法播放（音源问题）
 - 运行 `./services/musicdl/start.sh` 启动 MusicDL，默认地址 `http://localhost:3001`
+- 如果提示找不到 musicdl，执行 `python3 -m venv .venv && .venv/bin/pip install musicdl`，或设置 `MUSICDL_PYTHON`
+- 扩展未能自动拉起服务时，查看 `~/Library/Logs/ClaudefmMusicDL.log`（macOS），或重新执行 `node host/install.mjs --with-musicdl`
 - 使用 `curl -sS http://127.0.0.1:3001/health` 确认服务健康
 - 在设置面板中检查“MusicDL 音源地址”是否正确
 - MusicDL 仅提供其来源允许访问的完整音频；无法获取完整音频时会跳过该候选

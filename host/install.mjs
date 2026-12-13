@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
 
 function parseArgs(argv) {
   const out = {};
@@ -71,6 +73,21 @@ function normalizeExtensionIds(config, args) {
   return extensionIds;
 }
 
+function deriveExtensionId(extensionDir) {
+  const digest = crypto.createHash("sha256").update(extensionDir).digest("hex").slice(0, 32);
+  return Array.from(digest, (char) => String.fromCharCode(97 + parseInt(char, 16))).join("");
+}
+
+function validateExtensionIds(extensionIds) {
+  for (const id of extensionIds) {
+    if (!EXTENSION_ID_PATTERN.test(id)) {
+      throw new Error(
+        `Invalid extensionId: ${id}. Copy the 32-character ID from chrome://extensions or omit --extensionId to derive it from extension/.`
+      );
+    }
+  }
+}
+
 function isAbsolutePathForCurrentPlatform(targetPath) {
   return path.isAbsolute(String(targetPath || ""));
 }
@@ -105,6 +122,53 @@ function ensureExecutable(targetPath) {
   try {
     fs.chmodSync(targetPath, 0o755);
   } catch {}
+}
+
+function findPython() {
+  const candidates = [];
+  if (process.env.MUSICDL_PYTHON) candidates.push([process.env.MUSICDL_PYTHON]);
+  if (process.env.PYTHON) candidates.push([process.env.PYTHON]);
+  if (process.platform === "win32") {
+    candidates.push(["py", "-3"], ["python"]);
+  } else {
+    candidates.push(["python3"], ["python"]);
+  }
+  for (const candidate of candidates) {
+    const [command, ...prefixArgs] = candidate;
+    try {
+      execFileSync(command, [...prefixArgs, "--version"], { stdio: "ignore" });
+      return { command, prefixArgs };
+    } catch {}
+  }
+  return null;
+}
+
+function setupMusicdl() {
+  const repoRoot = path.resolve(__dirname, "..");
+  const venvDir = path.join(repoRoot, ".venv");
+  const pythonPath =
+    process.platform === "win32"
+      ? path.join(venvDir, "Scripts", "python.exe")
+      : path.join(venvDir, "bin", "python");
+  if (!fs.existsSync(pythonPath)) {
+    const base = findPython();
+    if (!base) {
+      throw new Error("Python 3 not found. Install Python 3 or set MUSICDL_PYTHON.");
+    }
+    execFileSync(base.command, [...base.prefixArgs, "-m", "venv", venvDir], {
+      stdio: "inherit",
+      cwd: repoRoot,
+    });
+  }
+  let installedNow = false;
+  try {
+    execFileSync(pythonPath, ["-c", "import musicdl"], { stdio: "ignore", cwd: repoRoot });
+  } catch {
+    execFileSync(pythonPath, ["-m", "pip", "install", "musicdl"], { stdio: "inherit", cwd: repoRoot });
+    installedNow = true;
+  }
+  execFileSync(pythonPath, ["-c", "import musicdl"], { stdio: "inherit", cwd: repoRoot });
+  return { ok: true, venvDir, pythonPath, installedNow };
 }
 
 function ensureDir(targetPath, summary) {
@@ -250,6 +314,8 @@ function printSummary({
   hostPath,
   dataDir,
   extensionIds,
+  extensionIdSource,
+  musicdlSetup,
   initSummary,
   installResult,
   runtimeConfigPath,
@@ -266,6 +332,7 @@ function printSummary({
     `Launcher: ${hostPath}`,
     `Data dir: ${dataDir}`,
     `Extension IDs: ${extensionIds.join(", ")}`,
+    `Extension ID source: ${extensionIdSource}`,
     "",
     "Created:",
     ...(initSummary.created.length ? initSummary.created.map((item) => `- ${item}`) : ["- (none)"]),
@@ -279,6 +346,18 @@ function printSummary({
   if ((installResult.registeredKeys || []).length) {
     lines.push("", "Windows registry keys:", ...installResult.registeredKeys.map((item) => `- ${item}`));
   }
+  if (musicdlSetup) {
+    lines.push(
+      "",
+      "MusicDL:",
+      ...(musicdlSetup.ok
+        ? [
+            `- ${musicdlSetup.installedNow ? "installed" : "ready"} in ${musicdlSetup.venvDir}`,
+            `- python: ${musicdlSetup.pythonPath}`,
+          ]
+        : [`- setup failed: ${musicdlSetup.error}`])
+    );
+  }
   if (warnings.length) {
     lines.push("", "Warnings:", ...warnings.map((item) => `- ${item}`));
   }
@@ -288,12 +367,15 @@ function printSummary({
 const platform = os.platform();
 const args = parseArgs(process.argv.slice(2));
 const { path: configPath, config } = resolveConfig(platform, args);
+const extensionDir = path.resolve(__dirname, "..", "extension");
+const derivedExtensionId = deriveExtensionId(extensionDir);
 const extensionIds = normalizeExtensionIds(config, args);
+let extensionIdSource = "config";
 if (!extensionIds.length) {
-  throw new Error(
-    "Missing extensionId. Set the platform install JSON (install-macos/install-linux/install-windows) or pass --extensionId <id>."
-  );
+  extensionIds.push(derivedExtensionId);
+  extensionIdSource = `derived from ${extensionDir}`;
 }
+validateExtensionIds(extensionIds);
 
 const defaultHostPath =
   platform === "win32" ? path.resolve(__dirname, "claudefm-host.cmd") : path.resolve(__dirname, "claudefm-host.sh");
@@ -307,6 +389,16 @@ if (platform !== "win32") ensureExecutable(hostPath);
 const dataDir = resolveDataDir(platform, config, args);
 const initSummary = initializeRuntimeData(dataDir);
 const runtimeConfigPath = writeRuntimeConfig({ dataDir });
+
+let musicdlSetup = null;
+if (args["with-musicdl"] === "true") {
+  try {
+    musicdlSetup = setupMusicdl();
+  } catch (error) {
+    musicdlSetup = { ok: false, error: error?.message || String(error) };
+    process.exitCode = 1;
+  }
+}
 
 const manifest = {
   name: "com.claudefm.host",
@@ -327,6 +419,8 @@ printSummary({
   hostPath,
   dataDir,
   extensionIds,
+  extensionIdSource,
+  musicdlSetup,
   initSummary,
   installResult,
   runtimeConfigPath,

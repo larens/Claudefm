@@ -83,6 +83,91 @@ function getLogFilePath() {
   return path.join(stateHome, "Claudefm", "ClaudefmHost.log");
 }
 
+function getMusicdlLogPath() {
+  return path.join(path.dirname(getLogFilePath()), "ClaudefmMusicDL.log");
+}
+
+function probeMusicdlHealth(timeoutMs = 600) {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { host: "127.0.0.1", port: 3001, path: "/health", timeout: timeoutMs },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 4096) body += chunk;
+        });
+        res.on("end", () => {
+          if (res.statusCode !== 200) return resolve(false);
+          const parsed = safeJsonParse(body);
+          resolve(parsed ? parsed.service === "musicdl" : true);
+        });
+        res.on("error", () => resolve(false));
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on("error", () => resolve(false));
+  });
+}
+
+let musicdlStartPromise = null;
+
+function getMusicdlLauncherPath() {
+  const name = os.platform() === "win32" ? "start.cmd" : "start.sh";
+  return path.resolve(__dirname, "..", "services", "musicdl", name);
+}
+
+async function ensureMusicdlRunning() {
+  if (await probeMusicdlHealth(500)) return { ok: true, alreadyRunning: true };
+  if (musicdlStartPromise) return musicdlStartPromise;
+  musicdlStartPromise = (async () => {
+    const launcher = getMusicdlLauncherPath();
+    if (!fs.existsSync(launcher)) {
+      return { ok: false, error: `MusicDL launcher not found: ${launcher}` };
+    }
+    const logPath = getMusicdlLogPath();
+    let logFd = "ignore";
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      logFd = fs.openSync(logPath, "a");
+    } catch {}
+    const command = os.platform() === "win32" ? "cmd.exe" : "/bin/sh";
+    const commandArgs = os.platform() === "win32" ? ["/c", launcher] : [launcher];
+    let child;
+    try {
+      child = spawn(command, commandArgs, {
+        cwd: path.dirname(launcher),
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: buildExecEnv(),
+        windowsHide: true,
+      });
+      child.unref();
+    } catch (error) {
+      return { ok: false, error: `Failed to start MusicDL: ${error?.message || String(error)}`, logPath };
+    } finally {
+      if (typeof logFd === "number") {
+        try { fs.closeSync(logFd); } catch {}
+      }
+    }
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (await probeMusicdlHealth(500)) return { ok: true, started: true, logPath };
+    }
+    return {
+      ok: false,
+      error: "MusicDL did not become healthy. Check that musicdl is installed (node host/install.mjs --with-musicdl).",
+      logPath,
+    };
+  })().finally(() => {
+    musicdlStartPromise = null;
+  });
+  return musicdlStartPromise;
+}
+
 function buildExecEnv() {
   const home = os.homedir();
   const sep = path.delimiter;
@@ -3021,6 +3106,25 @@ readNativeMessageStream(async (msg) => {
       sendNativeMessage(ensureMusicFile(msg));
       return;
     }
+    if (msg.type === "startMusicdl") {
+      sendNativeMessage(await ensureMusicdlRunning());
+      return;
+    }
+    if (msg.type === "getRuntimeStatus") {
+      const musicdlOk = await probeMusicdlHealth(800);
+      sendNativeMessage({
+        ok: true,
+        dataDir: getClaudefmFolder(),
+        platform: os.platform(),
+        node: process.version,
+        musicdl: {
+          ok: musicdlOk,
+          error: musicdlOk ? undefined : msgLang === "en" ? "MusicDL is not running" : "MusicDL 未运行",
+          logPath: getMusicdlLogPath(),
+        },
+      });
+      return;
+    }
     if (msg.type === "lyricInterlude") {
       const tracks = Array.isArray(msg.tracks) ? msg.tracks : [];
       const cleaned = [];
@@ -3597,4 +3701,7 @@ module.exports = {
   playbackLearningLine,
   cacheTrackEntry,
   cleanupExpiredCache,
+  ensureMusicdlRunning,
+  getMusicdlLauncherPath,
+  probeMusicdlHealth,
 };

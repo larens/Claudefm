@@ -28,8 +28,7 @@ const ports = new Set();
 const pendingLocationResolvers = new Map();
 const MUSICDL_HEALTH_URL = "http://127.0.0.1:3001/search?keyword=claudefm";
 const MUSICDL_HEALTH_TIMEOUT_MS = 3000;
-const MUSICDL_STARTUP_URL = "http://127.0.0.1:3001/health";
-let musicdlStartupRequested = false;
+let musicdlEnsurePromise = null;
 
 let externalInterruptActive = false;
 let welcomeInFlight = false;
@@ -69,23 +68,27 @@ async function getPreferences() {
 }
 
 async function ensureMusicdlBackend() {
-  if (musicdlStartupRequested) return;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), MUSICDL_HEALTH_TIMEOUT_MS);
-  try {
-    const response = await fetch(MUSICDL_HEALTH_URL, { signal: controller.signal });
-    if (response.ok) return;
-  } catch {} finally {
-    clearTimeout(timer);
-  }
+  if (musicdlEnsurePromise) return musicdlEnsurePromise;
+  musicdlEnsurePromise = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MUSICDL_HEALTH_TIMEOUT_MS);
+    try {
+      const response = await fetch(MUSICDL_HEALTH_URL, { signal: controller.signal });
+      if (response.ok) return true;
+    } catch {} finally {
+      clearTimeout(timer);
+    }
 
-  musicdlStartupRequested = true;
-  try {
-    const response = await fetch(MUSICDL_STARTUP_URL, { method: "GET" });
-    if (!response.ok) console.warn("[ClaudeFM] MusicDL backend start request failed", response.status);
-  } catch (error) {
-    console.warn("[ClaudeFM] MusicDL backend start request failed", error);
-  }
+    const response = await sendNative({ type: "startMusicdl", lang: currentLang });
+    if (!response?.ok) {
+      console.warn("[ClaudeFM] MusicDL auto-start failed", response?.error || "unknown");
+      return false;
+    }
+    return true;
+  })().finally(() => {
+    musicdlEnsurePromise = null;
+  });
+  return musicdlEnsurePromise;
 }
 
 async function getPlaybackFeedbackState() {
@@ -1545,6 +1548,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg.type === "readMemoryFile") {
         const res = await readMemoryFile();
         sendResponse(res);
+        return;
+      }
+      if (msg.type === "getSetupStatus") {
+        await ensureMusicdlBackend();
+        const res = await sendNative({ type: "getRuntimeStatus" });
+        if (!res?.ok) {
+          sendResponse({ ok: false, hostOk: false, error: res?.error || "Host 无响应" });
+          return;
+        }
+        sendResponse({ ...res, hostOk: true });
         return;
       }
       if (msg.type === "readListFile") {

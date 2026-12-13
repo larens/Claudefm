@@ -1,4 +1,5 @@
 const { __t, __lang } = window;
+const obT = (zh, en) => (__lang === "en" ? en : zh);
 
 const port = chrome.runtime.connect({ name: "sidepanel" });
 let portDisconnected = false;
@@ -69,6 +70,28 @@ const elSettingsKeepSession = document.getElementById("settingsKeepSession");
 const elSettingsAutoRecommend = document.getElementById("settingsAutoRecommend");
 const elSettingsMusicdlApiBase = document.getElementById("settingsMusicdlApiBase");
 const elSettingsMusicdlApiBaseSave = document.getElementById("settingsMusicdlApiBaseSave");
+const elSettingsOnboardingLabel = document.getElementById("settingsOnboardingLabel");
+const elSettingsOnboardingOpen = document.getElementById("settingsOnboardingOpen");
+
+const elOnboardingPanel = document.getElementById("onboardingPanel");
+const elOnboardingTitle = document.getElementById("onboardingTitle");
+const elOnboardingLead = document.getElementById("onboardingLead");
+const elOnboardingStepHost = document.getElementById("onboardingStepHost");
+const elOnboardingStepHostTitle = document.getElementById("onboardingStepHostTitle");
+const elOnboardingStepHostHint = document.getElementById("onboardingStepHostHint");
+const elOnboardingStepMusicdl = document.getElementById("onboardingStepMusicdl");
+const elOnboardingStepMusicdlTitle = document.getElementById("onboardingStepMusicdlTitle");
+const elOnboardingStepMusicdlHint = document.getElementById("onboardingStepMusicdlHint");
+const elOnboardingCommandWrap = document.getElementById("onboardingCommandWrap");
+const elOnboardingCommandLabel = document.getElementById("onboardingCommandLabel");
+const elOnboardingCommand = document.getElementById("onboardingCommand");
+const elOnboardingHint = document.getElementById("onboardingHint");
+const elOnboardingSuccess = document.getElementById("onboardingSuccess");
+const elBtnOnboardingCopy = document.getElementById("btnOnboardingCopy");
+const elBtnOnboardingRecheck = document.getElementById("btnOnboardingRecheck");
+const elBtnOnboardingDismiss = document.getElementById("btnOnboardingDismiss");
+const elBtnOnboardingStart = document.getElementById("btnOnboardingStart");
+const elBtnOnboardingClose = document.getElementById("btnOnboardingClose");
 
 const elSettingsDjAvatarPreview = document.getElementById("settingsDjAvatarPreview");
 const elSettingsDjAvatarFallback = document.getElementById("settingsDjAvatarFallback");
@@ -1065,7 +1088,8 @@ function refreshOverlayTransientUiState() {
   const overlayActive =
     (elSoulPanel && !elSoulPanel.hidden) ||
     (elHistoryPanel && !elHistoryPanel.hidden) ||
-    (elSettingsPanel && !elSettingsPanel.hidden);
+    (elSettingsPanel && !elSettingsPanel.hidden) ||
+    (elOnboardingPanel && !elOnboardingPanel.hidden);
   elApp.classList.toggle("overlay-active", Boolean(overlayActive));
 }
 
@@ -1120,6 +1144,160 @@ function closeSettingsPanel() {
   if (!elSettingsPanel) return;
   elSettingsPanel.hidden = true;
   refreshOverlayTransientUiState();
+}
+
+let onboardingChecking = false;
+
+function getOnboardingCommand() {
+  const extensionId = chrome.runtime?.id || "<ID>";
+  return `node host/install.mjs --extensionId ${extensionId} --with-musicdl`;
+}
+
+function applyOnboardingStaticText() {
+  if (elOnboardingTitle) elOnboardingTitle.textContent = obT("快速开始", "Quick start");
+  if (elOnboardingLead) elOnboardingLead.textContent = obT("完成下面两步，就可以开始听歌和聊天。", "Finish these two steps to start listening and chatting.");
+  if (elOnboardingStepHostTitle) elOnboardingStepHostTitle.textContent = obT("1. 注册本地 Host", "1. Register local Host");
+  if (elOnboardingStepMusicdlTitle) elOnboardingStepMusicdlTitle.textContent = obT("2. 准备 MusicDL", "2. Set up MusicDL");
+  if (elOnboardingCommandLabel) elOnboardingCommandLabel.textContent = obT("在仓库根目录执行：", "Run from the repo root:");
+  if (elOnboardingCommand) elOnboardingCommand.textContent = getOnboardingCommand();
+  if (elOnboardingSuccess) elOnboardingSuccess.textContent = obT("一切就绪，开始使用吧。", "All set. Enjoy!");
+  if (elBtnOnboardingCopy) elBtnOnboardingCopy.textContent = obT("复制命令", "Copy command");
+  if (elBtnOnboardingRecheck) elBtnOnboardingRecheck.textContent = obT("重新检测", "Check again");
+  if (elBtnOnboardingDismiss) elBtnOnboardingDismiss.textContent = obT("稍后", "Later");
+  if (elBtnOnboardingStart) elBtnOnboardingStart.textContent = obT("开始使用", "Start");
+  if (elSettingsOnboardingLabel) elSettingsOnboardingLabel.textContent = obT("初始化引导", "Setup guide");
+  if (elSettingsOnboardingOpen) elSettingsOnboardingOpen.textContent = obT("打开引导", "Open guide");
+}
+
+function setOnboardingStep(stepEl, hintEl, state, hint) {
+  if (stepEl) {
+    stepEl.classList.toggle("ok", state === "ok");
+    stepEl.classList.toggle("error", state === "error");
+  }
+  if (hintEl) hintEl.textContent = hint;
+}
+
+function openOnboardingPanel() {
+  if (!elOnboardingPanel) return;
+  closeSoulPanel();
+  closeHistoryPanel();
+  closeSettingsPanel();
+  applyOnboardingStaticText();
+  elOnboardingPanel.hidden = false;
+  refreshOverlayTransientUiState();
+}
+
+function closeOnboardingPanel({ dismiss = false } = {}) {
+  if (!elOnboardingPanel) return;
+  elOnboardingPanel.hidden = true;
+  refreshOverlayTransientUiState();
+  if (dismiss) void chrome.storage.local.set({ onboardingDismissedV1: true });
+}
+
+async function refreshOnboardingStatus({ fromAuto = false } = {}) {
+  if (onboardingChecking) return null;
+  onboardingChecking = true;
+  if (elBtnOnboardingRecheck) elBtnOnboardingRecheck.disabled = true;
+  if (elOnboardingCommandWrap) elOnboardingCommandWrap.hidden = false;
+  if (elOnboardingSuccess) elOnboardingSuccess.hidden = true;
+  if (elBtnOnboardingStart) elBtnOnboardingStart.hidden = true;
+  if (elBtnOnboardingDismiss) elBtnOnboardingDismiss.hidden = false;
+  if (elOnboardingHint) elOnboardingHint.textContent = "";
+  const checking = obT("检测中…", "Checking…");
+  setOnboardingStep(elOnboardingStepHost, elOnboardingStepHostHint, "pending", checking);
+  setOnboardingStep(elOnboardingStepMusicdl, elOnboardingStepMusicdlHint, "pending", checking);
+
+  let status;
+  try {
+    status = await chrome.runtime.sendMessage({ type: "getSetupStatus" });
+  } catch (error) {
+    status = { ok: false, hostOk: false, error: error?.message || String(error) };
+  }
+
+  const hostOk = Boolean(status?.hostOk);
+  const musicdl = status?.musicdl || null;
+  const musicdlOk = Boolean(hostOk && musicdl?.ok);
+  const allOk = hostOk && musicdlOk;
+
+  setOnboardingStep(
+    elOnboardingStepHost,
+    elOnboardingStepHostHint,
+    hostOk ? "ok" : "error",
+    hostOk ? obT("已连接", "Connected") : obT("未连接", "Not connected")
+  );
+  if (!hostOk) {
+    setOnboardingStep(elOnboardingStepMusicdl, elOnboardingStepMusicdlHint, "pending", obT("等待 Host 连接", "Waiting for Host"));
+  } else {
+    setOnboardingStep(
+      elOnboardingStepMusicdl,
+      elOnboardingStepMusicdlHint,
+      musicdlOk ? "ok" : "error",
+      musicdlOk ? obT("运行中", "Running") : obT("未运行", "Not running")
+    );
+  }
+
+  if (elOnboardingCommandWrap) elOnboardingCommandWrap.hidden = allOk;
+  if (elOnboardingSuccess) elOnboardingSuccess.hidden = !allOk;
+  if (elBtnOnboardingStart) elBtnOnboardingStart.hidden = !allOk;
+  if (elBtnOnboardingDismiss) elBtnOnboardingDismiss.hidden = allOk;
+
+  if (!hostOk) {
+    const detail = status?.error && !String(status.error).includes("Host 无响应") ? ` ${status.error}` : "";
+    if (elOnboardingHint) {
+      elOnboardingHint.textContent =
+        obT("执行命令后如果仍显示未连接，请完全退出并重启浏览器。", "If it still shows not connected after running the command, fully quit and restart the browser.") +
+        detail;
+    }
+  } else if (!musicdlOk) {
+    const detail = musicdl?.error ? String(musicdl.error) : obT("MusicDL 未运行。", "MusicDL is not running.");
+    const log = musicdl?.logPath ? `\n${obT("日志", "Log")}: ${musicdl.logPath}` : "";
+    if (elOnboardingHint) elOnboardingHint.textContent = `${detail}${log}`;
+  } else if (elOnboardingHint) {
+    elOnboardingHint.textContent = obT(
+      "聊天还需本机安装 Claude Code CLI，或在设置中配置云端 AI。",
+      "Chat also needs Claude Code CLI installed locally, or cloud AI configured in Settings."
+    );
+  }
+
+  if (allOk) {
+    void chrome.storage.local.set({ onboardingCompletedV1: true, onboardingDismissedV1: false });
+    if (fromAuto) {
+      setTimeout(() => {
+        if (elOnboardingPanel && !elOnboardingPanel.hidden) closeOnboardingPanel();
+      }, 1200);
+    }
+  }
+
+  onboardingChecking = false;
+  if (elBtnOnboardingRecheck) elBtnOnboardingRecheck.disabled = false;
+  return status;
+}
+
+async function maybeRunOnboarding() {
+  let stored = {};
+  try {
+    stored = await chrome.storage.local.get(["onboardingCompletedV1", "onboardingDismissedV1"]);
+  } catch {}
+  if (stored.onboardingCompletedV1 || stored.onboardingDismissedV1) return;
+  openOnboardingPanel();
+  await refreshOnboardingStatus({ fromAuto: true });
+}
+
+async function copyOnboardingCommand() {
+  const text = elOnboardingCommand?.textContent || getOnboardingCommand();
+  try {
+    await navigator.clipboard.writeText(text);
+    if (elOnboardingHint) elOnboardingHint.textContent = obT("命令已复制，请到终端执行。", "Command copied. Run it in your terminal.");
+  } catch {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(elOnboardingCommand);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } catch {}
+    if (elOnboardingHint) elOnboardingHint.textContent = obT("请手动复制选中的命令。", "Please copy the selected command manually.");
+  }
 }
 
 async function refreshAiToolSettingsUI(forceRefresh = false) {
@@ -2296,6 +2474,47 @@ if (elSettingsPanel) {
   });
 }
 
+if (elBtnOnboardingClose) {
+  elBtnOnboardingClose.addEventListener("click", () => closeOnboardingPanel({ dismiss: true }));
+}
+
+if (elBtnOnboardingDismiss) {
+  elBtnOnboardingDismiss.addEventListener("click", () => closeOnboardingPanel({ dismiss: true }));
+}
+
+if (elBtnOnboardingStart) {
+  elBtnOnboardingStart.addEventListener("click", () => {
+    void chrome.storage.local.set({ onboardingCompletedV1: true });
+    closeOnboardingPanel();
+  });
+}
+
+if (elBtnOnboardingRecheck) {
+  elBtnOnboardingRecheck.addEventListener("click", () => {
+    void refreshOnboardingStatus();
+  });
+}
+
+if (elBtnOnboardingCopy) {
+  elBtnOnboardingCopy.addEventListener("click", () => {
+    void copyOnboardingCommand();
+  });
+}
+
+if (elOnboardingPanel) {
+  elOnboardingPanel.addEventListener("click", (e) => {
+    if (e.target === elOnboardingPanel) closeOnboardingPanel({ dismiss: true });
+  });
+}
+
+if (elSettingsOnboardingOpen) {
+  elSettingsOnboardingOpen.addEventListener("click", () => {
+    void chrome.storage.local.set({ onboardingDismissedV1: false });
+    openOnboardingPanel();
+    void refreshOnboardingStatus();
+  });
+}
+
 // Auto-detect URLs in chat and trigger podcast generation
 let podcastActive = false;
 let podcastTimeoutTimer = null;
@@ -2567,7 +2786,10 @@ if (elSettingsDjAvatarUpload && elSettingsDjAvatarFile) {
 
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
-  if (elHistoryPanel && !elHistoryPanel.hidden) {
+  if (elOnboardingPanel && !elOnboardingPanel.hidden) {
+    e.preventDefault();
+    closeOnboardingPanel({ dismiss: true });
+  } else if (elHistoryPanel && !elHistoryPanel.hidden) {
     e.preventDefault();
     closeHistoryPanel();
   } else if (elSoulPanel && !elSoulPanel.hidden) {
@@ -2584,6 +2806,8 @@ updateSendState();
 safePost({ type: "ready", lang: __lang });
 
 (async () => {
+  applyOnboardingStaticText();
+  void maybeRunOnboarding();
   const prefs = await getPreferences();
   await loadTrackVotes();
   setDjNameUI(prefs.djName || "Claudefm");

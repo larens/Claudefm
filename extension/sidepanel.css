@@ -301,6 +301,119 @@ body {
   line-height: 1.35;
 }
 
+.onboardingBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 2px;
+  overflow: auto;
+}
+
+.onboardingLead {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.onboardingSteps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.onboardingStep {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--borderSoft);
+  background: var(--surface);
+}
+
+.onboardingDot {
+  width: 10px;
+  height: 10px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex: 0 0 auto;
+}
+
+.onboardingStep.ok .onboardingDot {
+  background: var(--green);
+}
+
+.onboardingStep.error .onboardingDot {
+  background: #ff3b30;
+}
+
+.onboardingStepTitle {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.onboardingStepHint {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.onboardingCommandWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.onboardingCommandLabel {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.onboardingCommand {
+  margin: 0;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--borderSoft);
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+
+.onboardingActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.onboardingPrimary {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--borderSoft));
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+}
+
+.onboardingSuccess {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--borderSoft));
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  font-size: 13px;
+}
+
+.onboardingFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
 .settingsDivider {
   height: 1px;
   background: var(--borderSoft);

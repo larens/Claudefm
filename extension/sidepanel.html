@@ -210,6 +210,13 @@
           <div class="memoryStatus" id="settingsStatus"></div>
           <div class="settingsBody">
             <div class="settingsRow">
+              <div class="settingsLabel" id="settingsOnboardingLabel">初始化引导</div>
+              <div class="settingsInline">
+                <button class="settingsBtn" id="settingsOnboardingOpen">打开引导</button>
+              </div>
+            </div>
+            <div class="settingsDivider"></div>
+            <div class="settingsRow">
               <div class="settingsLabel" data-i18n="DJ 名称">DJ 名称</div>
               <div class="settingsInline">
                 <input class="settingsInput" id="settingsDjNameInput" maxlength="8" />
@@ -328,6 +335,55 @@
               </div>
             </div>
             <div class="settingsHint" id="settingsHint"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="memoryPanel" id="onboardingPanel" hidden>
+        <div class="memoryCard onboardingCard" role="dialog" aria-modal="true" aria-label="快速开始">
+          <div class="memoryHeader">
+            <div class="memoryTitle" id="onboardingTitle">快速开始</div>
+            <button class="iconBtn iconBtnSoft" id="btnOnboardingClose" aria-label="关闭" data-i18n-aria="关闭">
+              <span class="iconSlot" aria-hidden="true">
+                <svg class="btnIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 6L6 18" />
+                  <path d="M6 6l12 12" />
+                </svg>
+              </span>
+            </button>
+          </div>
+          <div class="onboardingBody">
+            <div class="onboardingLead" id="onboardingLead">完成下面两步，就可以开始听歌和聊天。</div>
+            <div class="onboardingSteps">
+              <div class="onboardingStep" id="onboardingStepHost">
+                <span class="onboardingDot" aria-hidden="true"></span>
+                <div class="onboardingStepText">
+                  <div class="onboardingStepTitle" id="onboardingStepHostTitle">1. 注册本地 Host</div>
+                  <div class="onboardingStepHint" id="onboardingStepHostHint">检测中…</div>
+                </div>
+              </div>
+              <div class="onboardingStep" id="onboardingStepMusicdl">
+                <span class="onboardingDot" aria-hidden="true"></span>
+                <div class="onboardingStepText">
+                  <div class="onboardingStepTitle" id="onboardingStepMusicdlTitle">2. 准备 MusicDL</div>
+                  <div class="onboardingStepHint" id="onboardingStepMusicdlHint">检测中…</div>
+                </div>
+              </div>
+            </div>
+            <div class="onboardingCommandWrap" id="onboardingCommandWrap">
+              <div class="onboardingCommandLabel" id="onboardingCommandLabel">在仓库根目录执行：</div>
+              <pre class="onboardingCommand" id="onboardingCommand"></pre>
+              <div class="onboardingActions">
+                <button class="settingsBtn onboardingPrimary" id="btnOnboardingCopy">复制命令</button>
+                <button class="settingsBtn" id="btnOnboardingRecheck">重新检测</button>
+              </div>
+            </div>
+            <div class="onboardingSuccess" id="onboardingSuccess" hidden>一切就绪，开始使用吧。</div>
+            <div class="settingsHint" id="onboardingHint"></div>
+            <div class="onboardingFooter">
+              <button class="settingsBtn" id="btnOnboardingDismiss">稍后</button>
+              <button class="settingsBtn onboardingPrimary" id="btnOnboardingStart" hidden>开始使用</button>
+            </div>
           </div>
         </div>
       </div>
