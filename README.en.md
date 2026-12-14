@@ -43,7 +43,7 @@ Do this in order:
    - Run curl -sS http://127.0.0.1:3001/health. It should return {"ok":true,"service":"musicdl","port":3001}
    - Click the Claudefm icon in the browser toolbar to open the Side Panel. The first-run Quick Start guide should show Host connected and MusicDL running.
    - If it shows not connected, fully quit the browser and reopen it.
-6. Check local AI tools: try claude --version, codex --version, and opencode --version; WorkBuddy includes the CodeBuddy CLI after installation. At least one is enough. Do not log in or change my account; if none are available, only give me the available installation options and their impact, then wait for my approval.
+6. Check OpenCode first: run opencode --version. Version >= 1.18 can use the free opencode/big-pickle model without signing in; if it is older, ask me to run opencode upgrade. If OpenCode is absent, check claude --version, codex --version, and the CodeBuddy CLI bundled with WorkBuddy. Do not log in or change my account; if none are available, only give me the available installation options and their impact, then wait for my approval.
 7. Finally summarize: commands run, repository directory, extension ID, Host/MusicDL verification results, available local AI tools, and anything I still need to do manually.
 ```
 
@@ -55,16 +55,18 @@ If the agent reports `Missing extensionId` or `--with-musicdl` has no effect, th
 
 ## Local AI Engine
 
-The host automatically detects installed local AI tools. The following can be called directly:
+The host automatically detects installed local AI tools and prefers the free, no-login option:
 
+- **OpenCode**: `opencode`, defaulting to the free `opencode/big-pickle` model with no login; requires OpenCode `>= 1.18`
 - **Claude Code**: `claude`
 - **Codex**: `codex`
-- **OpenCode**: `opencode`
 - **WorkBuddy**: uses the bundled CodeBuddy CLI and requires signing in to WorkBuddy first
 
-If multiple tools are installed, choose Auto Detect or a specific tool in Side Panel Settings → AI Engine. If a tool is not signed in, chat reports a clear login error instead of failing silently.
+If multiple tools are installed, choose Auto Detect or a specific tool in Side Panel Settings → AI Engine; Auto mode prefers OpenCode. Tools that require login report a clear error instead of failing silently.
 
-For OpenCode, run `opencode auth login` first; for WorkBuddy, sign in to the desktop app first.
+OpenCode's free model needs no login; if it reports an old version, run `opencode upgrade`. For WorkBuddy, sign in to the desktop app first.
+
+OpenCode free models share a public quota. If the quota is exhausted, retry later or set `OPENCODE_MODEL` to another `opencode/*-free` model.
 
 ## Repo Layout
 
@@ -125,7 +127,7 @@ For OpenCode, run `opencode auth login` first; for WorkBuddy, sign in to the des
 - Chrome / Edge / Brave / Arc / Chromium
 - Node.js `>=18` (recommended)
 - Python 3 (optional, fallback when Node.js is unavailable)
-- At least one callable local AI tool: Claude Code, Codex, OpenCode, or WorkBuddy
+- Recommended: OpenCode `>= 1.18` for the free model; Claude Code, Codex, or WorkBuddy also work
 
 ### 1. Load The Extension
 
@@ -347,8 +349,9 @@ Typical contents:
 - Fully quit and restart the browser
 
 - No callable local AI tool found
-- Install and sign in to Claude Code, Codex, OpenCode, or WorkBuddy
-- Claude Code, Codex, and OpenCode require their commands in `PATH`; you can also set `CLAUDE_BIN`, `CODEX_BIN`, or `OPENCODE_BIN` to an absolute path
+- Install OpenCode `>= 1.18` first; the free model needs no login. If it is old, run `opencode upgrade`
+- Alternatively, install and sign in to Claude Code, Codex, or WorkBuddy
+- The command must be in `PATH`; you can also set `CLAUDE_BIN`, `CODEX_BIN`, or `OPENCODE_BIN` to an absolute path
 - WorkBuddy requires the desktop app and a completed sign-in
 - Open Side Panel Settings → AI Engine and click Refresh Detection to check the tool status
 

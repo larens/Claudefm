@@ -43,7 +43,7 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
    - 执行 curl -sS http://127.0.0.1:3001/health，应返回 {"ok":true,"service":"musicdl","port":3001}
    - 点击浏览器工具栏的 Claudefm 图标打开 Side Panel，首次会出现“快速开始”，应显示 Host 已连接、MusicDL 运行中。
    - 如果显示未连接，完全退出浏览器再重新打开。
-6. 检查本地可用的 AI 工具：依次尝试 claude --version、codex --version、opencode --version；WorkBuddy 安装后自带 CodeBuddy CLI。至少有一个可用即可。不要自动登录或修改账号；如果一个都没有，只把可选安装方案和影响告诉我，等我确认。
+6. 优先检查 OpenCode：执行 opencode --version。版本 >= 1.18 时可直接使用免费模型 opencode/big-pickle，无需登录；版本过旧就提示我执行 opencode upgrade。若没有 OpenCode，再检查 claude --version、codex --version 和 WorkBuddy 自带的 CodeBuddy CLI。不要自动登录或修改账号；如果都没有，只把可选安装方案和影响告诉我，等我确认。
 7. 最后汇总：执行过的命令、仓库目录、扩展 ID、Host/MusicDL 验证结果、可用的本地 AI 工具，以及还需要我手动做什么。
 ```
 
@@ -55,16 +55,18 @@ Claudefm 是一个 Chromium Side Panel 扩展，把"DJ 对话 + 歌单推荐 + �
 
 ## 本地 AI 引擎
 
-Host 会自动检测本机已安装的 AI 工具，当前可直接调用：
+Host 会自动检测本机已安装的 AI 工具，优先使用免费且无需登录的方案：
 
+- **OpenCode**：命令 `opencode`，默认模型 `opencode/big-pickle`，无需登录；需要 OpenCode `>= 1.18`
 - **Claude Code**：命令 `claude`
 - **Codex**：命令 `codex`
-- **OpenCode**：命令 `opencode`
 - **WorkBuddy**：调用应用内置的 CodeBuddy CLI，需先在 WorkBuddy 中登录
 
-如果同时安装了多个工具，可以在 Side Panel 设置 → AI 引擎中选择“自动检测”或手动指定。工具未登录时，聊天会提示先完成登录，不会静默失败。
+如果同时安装了多个工具，可以在 Side Panel 设置 → AI 引擎中选择“自动检测”或手动指定；自动模式会优先选 OpenCode。使用需要登录的工具时，聊天会提示先完成登录，不会静默失败。
 
-OpenCode 未登录时可先执行 `opencode auth login`；WorkBuddy 请先在桌面应用中登录。
+OpenCode 免费模型无需登录；如果提示版本过旧，先执行 `opencode upgrade`。WorkBuddy 请先在桌面应用中登录。
+
+OpenCode 免费模型有公共额度限制；额度用完后可以稍后重试，或设置环境变量 `OPENCODE_MODEL` 改用其他 `opencode/*-free` 模型。
 
 ## 仓库结构
 
@@ -117,7 +119,7 @@ OpenCode 未登录时可先执行 `opencode auth login`；WorkBuddy 请先在桌
 - Chrome / Edge / Brave / Arc / Chromium 等 Chromium 浏览器
 - Node.js `>=18`（推荐）
 - Python 3（可选，Node.js 不可用时回退使用）
-- 至少安装一个可调用的本地 AI 工具：Claude Code、Codex、OpenCode 或 WorkBuddy
+- 推荐安装 OpenCode `>= 1.18`，可直接使用免费模型；也可以改用 Claude Code、Codex 或 WorkBuddy
 
 ### 1. 加载扩展
 
@@ -339,8 +341,9 @@ node host/install.mjs --with-musicdl
 - 完全退出并重启浏览器
 
 - 找不到可用的本地 AI 工具
-- 安装并登录 Claude Code、Codex、OpenCode 或 WorkBuddy 中的任意一个
-- Claude Code、Codex、OpenCode 需要对应命令在 `PATH` 中；也可以用 `CLAUDE_BIN`、`CODEX_BIN`、`OPENCODE_BIN` 指定绝对路径
+- 优先安装 OpenCode `>= 1.18`，免费模型无需登录；若版本过旧，执行 `opencode upgrade`
+- 也可以安装并登录 Claude Code、Codex 或 WorkBuddy
+- 对应命令需要在 `PATH` 中；也可以用 `CLAUDE_BIN`、`CODEX_BIN`、`OPENCODE_BIN` 指定绝对路径
 - WorkBuddy 需要先安装桌面应用并完成登录
 - 可在 Side Panel 设置 → AI 引擎中点击“刷新检测”，确认工具状态
 

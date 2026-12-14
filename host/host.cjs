@@ -385,6 +385,19 @@ function detectAppForTool(toolDef) {
   return { found: false, path: "" };
 }
 
+function probeToolVersion(command, timeoutMs = 3000) {
+  try {
+    const result = spawnSync(command, ["--version"], {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      env: buildExecEnv(),
+    });
+    return parseAiToolVersion(`${result.stdout || ""}\n${result.stderr || ""}`);
+  } catch {
+    return "";
+  }
+}
+
 let _detectionCache = null;
 let _detectionCacheTs = 0;
 const DETECTION_CACHE_TTL_MS = 30000;
@@ -409,9 +422,12 @@ function detectLocalAiTools(forceRefresh = false) {
     try {
       detectedPathIsFile = Boolean(detected.path) && fs.statSync(detected.path).isFile();
     } catch {}
-    const callable = installed && detectedPathIsFile && def.executionMode === "cli" && Boolean(def.adapter);
+    const toolVersion = installed && detectedPathIsFile && def.minimumVersion ? probeToolVersion(detected.path) : "";
+    const versionSupported = !def.minimumVersion || !toolVersion || isVersionAtLeast(toolVersion, def.minimumVersion);
+    const callable = installed && detectedPathIsFile && def.executionMode === "cli" && Boolean(def.adapter) && versionSupported;
     let statusText = "未安装";
-    if (installed && callable) statusText = "已安装，可直接调用";
+    if (installed && callable) statusText = def.freeTier ? "已安装，可直接调用（免费模型）" : "已安装，可直接调用";
+    else if (installed && toolVersion && !versionSupported) statusText = `已安装，版本 ${toolVersion} 过旧`;
     else if (installed) statusText = "已安装，暂不支持直接调用";
     tools.push({
       id: def.id,
@@ -421,6 +437,10 @@ function detectLocalAiTools(forceRefresh = false) {
       callable,
       executionMode: def.executionMode,
       adapter: def.adapter || "",
+      defaultModel: def.defaultModel || "",
+      minimumVersion: def.minimumVersion || "",
+      freeTier: Boolean(def.freeTier),
+      toolVersion,
       statusText,
       resolvedPath: detected.path || "",
       priority: def.priority,
@@ -463,6 +483,10 @@ function isLocalAiAuthError(text) {
   return /authentication required|please\s+(?:use\s+\/login|log\s*in|sign\s*in)|not\s+logged\s+in|sign-in has expired|unauthorized|invalid api key|api key.*(?:missing|invalid)|http\s*401|\b401\b/i.test(
     String(text || "")
   );
+}
+
+function isOpenCodeFreeLimitError(text) {
+  return /free usage limit reached|free limit|subscribe to opencode go|free models work in opencode/i.test(String(text || ""));
 }
 
 function buildAuthRequiredError(tool, detail) {
@@ -522,6 +546,31 @@ function processFailure(tool, outcome, extra = "") {
   if (outcome?.spawnError) return { ok: false, error: `无法启动 ${tool.label}：${outcome.spawnError}` };
   const detail = summarizeProcessOutput(outcome?.stderr || outcome?.stdout || extra);
   return { ok: false, error: `${tool.label} 调用失败${outcome?.code != null ? `（退出码 ${outcome.code}）` : ""}${detail ? `：${detail}` : ""}` };
+}
+
+function parseAiToolVersion(text) {
+  const match = String(text || "").match(/\b(\d+)\.(\d+)\.(\d+)\b/);
+  return match ? `${match[1]}.${match[2]}.${match[3]}` : "";
+}
+
+function isVersionAtLeast(actual, minimum) {
+  const parse = (value) => String(value || "").split(".").map((part) => Number(part) || 0);
+  const a = parse(actual);
+  const b = parse(minimum);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] || 0) > (b[i] || 0)) return true;
+    if ((a[i] || 0) < (b[i] || 0)) return false;
+  }
+  return true;
+}
+
+function buildOpenCodeArgs(tool, prompt) {
+  const configuredModel = String(process.env.OPENCODE_MODEL || "").trim();
+  const model = configuredModel || tool?.defaultModel || "opencode/big-pickle";
+  const args = ["run", "--format", "json"];
+  if (model) args.push("--model", model);
+  args.push(prompt);
+  return args;
 }
 
 function extractAiStructuredResult(payload) {
@@ -613,17 +662,35 @@ async function runCodex(tool, prompt, schema) {
 }
 
 async function runOpenCode(tool, prompt) {
-  const authOutcome = await runAiCliProcess(tool.resolvedPath || "opencode", ["auth", "list"], { timeoutMs: 5000 });
-  if (authOutcome.ok && /\b0\s+credentials\b/i.test(authOutcome.stdout)) {
+  const command = tool.resolvedPath || "opencode";
+  const minimumVersion = tool.minimumVersion || "1.18.0";
+  const versionOutcome = await runAiCliProcess(command, ["--version"], { timeoutMs: 3000 });
+  const version = parseAiToolVersion(`${versionOutcome.stdout}\n${versionOutcome.stderr}`);
+  if (version && !isVersionAtLeast(version, minimumVersion)) {
     return {
       ok: false,
-      error: `${tool.label} 尚未登录，请先执行 opencode auth login 完成登录`,
+      error: `${tool.label} 当前版本 ${version} 过旧，免费模型需要 ${minimumVersion} 或更高版本。请先执行 opencode upgrade 后重试`,
     };
   }
-  const outcome = await runAiCliProcess(tool.resolvedPath || "opencode", ["run", "--format", "json", prompt]);
+  const outcome = await runAiCliProcess(command, buildOpenCodeArgs(tool, prompt));
   const eventResult = extractOpenCodeEvents(outcome.stdout);
   const combined = [outcome.stderr, eventResult.error, outcome.stdout].filter(Boolean).join("\n");
   if (isLocalAiAuthError(combined)) return buildAuthRequiredError(tool, combined);
+  if (isOpenCodeFreeLimitError(combined)) {
+    return {
+      ok: false,
+      error: `${tool.label} 的免费额度已用完。可以稍后重试、切换 OPENCODE_MODEL 到另一个 opencode/*-free 模型，或配置自己的 OpenCode 提供商`,
+    };
+  }
+  if (/update opencode|upgrade required|free models|statusCode["']?\s*:\s*426|\b426\b/i.test(combined)) {
+    return {
+      ok: false,
+      error: `${tool.label} 需要更新后才能使用免费模型。请执行 opencode upgrade 后重试`,
+    };
+  }
+  if (eventResult.error && !eventResult.text && outcome.code === 0) {
+    return { ok: false, error: `${tool.label} 调用失败：${summarizeProcessOutput(eventResult.error)}` };
+  }
   if (outcome.timedOut || outcome.spawnError || outcome.code !== 0) return processFailure(tool, outcome, eventResult.error);
   const parsed = extractJsonFromText(eventResult.text);
   if (parsed) return { ok: true, result: parsed };
@@ -3934,8 +4001,12 @@ module.exports = {
   getMusicdlLauncherPath,
   probeMusicdlHealth,
   detectLocalAiTools,
+  buildOpenCodeArgs,
   extractAiStructuredResult,
   extractOpenCodeEvents,
   isLocalAiAuthError,
+  isOpenCodeFreeLimitError,
+  isVersionAtLeast,
+  parseAiToolVersion,
   runWithLocalAiTool,
 };
